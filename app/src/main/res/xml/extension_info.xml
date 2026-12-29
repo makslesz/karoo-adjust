@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ExtensionInfo
+    displayName="@string/extension_name"
+    icon="@drawable/ic_adjust"
+    id="karoo-adjust"
+    scansDevices="false">
+
+    <DataType
+        description="@string/dt_micro_adjust_desc"
+        displayName="@string/dt_micro_adjust"
+        graphical="true"
+        icon="@drawable/ic_adjust"
+        typeId="micro-adjust" />
+
+    <BonusAction
+        actionId="microadjust-outboard"
+        displayName="@string/action_outboard" />
+
+    <BonusAction
+        actionId="microadjust-inboard"
+        displayName="@string/action_inboard" />
+
+    <BonusAction
+        actionId="open-adjust-ui"
+        displayName="@string/action_open_ui" />
+
+</ExtensionInfo>

@@ -59,12 +59,6 @@ data class ConnectResult(
     val serviceCount: Int = 0,
 )
 
-data class MicroAdjustWriteResult(
-    val success: Boolean,
-    val confirmedState: MicroAdjustState?,
-    val detail: String,
-)
-
 data class AxsSnapshot(
     val serial: String?,
     val modelId: Int?,
@@ -117,7 +111,6 @@ class AxsBleClient(private val context: Context) {
 
     @Volatile private var pendingConnect: CompletableDeferred<Pair<Boolean, Int>>? = null
     @Volatile private var pendingDiscover: CompletableDeferred<Pair<Boolean, Int>>? = null
-    @Volatile private var pendingMtu: CompletableDeferred<Int>? = null
     @Volatile private var pendingRead: CompletableDeferred<Pair<UUID, ByteArray?>>? = null
     @Volatile private var pendingWrite: CompletableDeferred<Pair<UUID, Int>>? = null
     @Volatile private var pendingDescriptorWrite: CompletableDeferred<Int>? = null
@@ -326,7 +319,6 @@ class AxsBleClient(private val context: Context) {
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             logBle("onMtuChanged: mtu=$mtu status=$status")
-            pendingMtu?.complete(mtu)
         }
 
         // API 33+ read callback
@@ -770,93 +762,6 @@ class AxsBleClient(private val context: Context) {
         return ProtobufCodec.combineMicroAdjust(cfg, status)
     }
 
-    /** Preferred payload shape once verified on hardware for this session. */
-    @Volatile private var preferredTrimFullMessage: Boolean? = null
-
-    /**
-     * Writes a new MicroAdjust trim step to encrypted `d905000b` (`drivetrain_status`,
-     * properties `[R,W,N]`) sealed with `deviceKey` via AES-128-EAX, then verifies the
-     * change by reading back plaintext `d905000a`.
-     */
-    suspend fun writeMicroAdjust(
-        deviceKey: ByteArray,
-        targetTrim: Int,
-    ): MicroAdjustWriteResult = gattMutex.withLock {
-        val before = readLiveMicroAdjustLocked(deviceKey)
-            ?: return@withLock MicroAdjustWriteResult(false, null, "Could not read current MicroAdjust (d905000b)")
-
-        if (targetTrim !in before.min..before.max) {
-            return@withLock MicroAdjustWriteResult(
-                false,
-                before,
-                "Target $targetTrim outside bounds ${before.min}..${before.max}",
-            )
-        }
-        if (targetTrim == before.current) {
-            return@withLock MicroAdjustWriteResult(true, before, "Already at $targetTrim")
-        }
-
-        // Read current drivetrain_status so full-message fallback preserves exact gearFront & gearRear
-        val currentStatus = readCharacteristicLocked(AxsUuids.LIVE_STATE_CHAR)?.let { frame ->
-            runCatching {
-                ProtobufCodec.decodeDrivetrainStatus(SramBond.decryptFrame(deviceKey, frame))
-            }.getOrNull()
-        }
-
-        suspend fun tryWrite(label: String, plaintext: ByteArray): Pair<Boolean, MicroAdjustState?> {
-            val sealed = SramBond.encryptFrame(deviceKey, plaintext)
-            logBle("Write MicroAdjust ($label) pt=${ByteUtils.bytesToHex(plaintext)} (${sealed.size}B) -> d905000b")
-            val writeOk = writeCharacteristicLocked(
-                charUuid = AxsUuids.LIVE_STATE_CHAR,
-                payload = sealed,
-                serviceUuid = null,
-                withResponse = true,
-            )
-            logBle("Write MicroAdjust ($label) gattOk=$writeOk")
-            if (!writeOk) return false to null
-
-            // Allow derailleur motor/state machine to apply step, then read back d905000b
-            delay(350L)
-            val after = readLiveMicroAdjustLocked(deviceKey)
-            logBle("Readback d905000b after $label: before=${before.current} after=${after?.current}")
-            return (after?.current == targetTrim) to after
-        }
-
-        val tryOrder = when (preferredTrimFullMessage) {
-            true -> listOf(true, false)
-            false -> listOf(false, true)
-            null -> listOf(false, true) // Try minimal field-22-only first, then full status
-        }
-
-        var lastAfter: MicroAdjustState? = before
-        for (useFull in tryOrder) {
-            val plaintext = if (useFull && currentStatus != null) {
-                ProtobufCodec.encodeDrivetrainStatus(currentStatus.copy(trimRear = targetTrim))
-            } else if (!useFull) {
-                ProtobufCodec.encodeDrivetrainTrimOnly(targetTrim)
-            } else {
-                continue
-            }
-            val label = if (useFull) "full-status" else "trim-only"
-            val (moved, after) = tryWrite(label, plaintext)
-            if (after != null) lastAfter = after
-            if (moved) {
-                preferredTrimFullMessage = useFull
-                return@withLock MicroAdjustWriteResult(
-                    success = true,
-                    confirmedState = after,
-                    detail = "Trim ${before.current} -> ${after?.current}/${before.max} ($label)",
-                )
-            }
-        }
-
-        MicroAdjustWriteResult(
-            success = false,
-            confirmedState = lastAfter,
-            detail = "d905000b write did not move trim (stayed ${lastAfter?.current}/${before.max})",
-        )
-    }
-
     /**
      * Performs the verified offline SRAMBond v1 pairing handshake on `d905ee52`
      * (PROTOCOL.md §6). Component must be in pairing mode (AXS button held until blinking).
@@ -963,7 +868,8 @@ class AxsBleClient(private val context: Context) {
                         BluetoothGattCharacteristic.PROPERTY_SIGNED_WRITE
                     )) != 0
                 val isDfu = service.uuid == AxsUuids.NORDIC_DFU_SERVICE ||
-                    ch.uuid == AxsUuids.BUTTONLESS_DFU_CONTROL_POINT
+                    ch.uuid == AxsUuids.BUTTONLESS_DFU_CONTROL_POINT ||
+                    ch.uuid == AxsUuids.LEGACY_DFU_CONTROL_POINT
 
                 val tag = when {
                     isDfu -> " [DFU-FORBIDDEN]"
@@ -1061,7 +967,11 @@ class AxsBleClient(private val context: Context) {
 
     private fun gattStatusName(status: Int): String = when (status) {
         0 -> "SUCCESS"
+        2 -> "READ_NOT_PERMITTED"
+        3 -> "WRITE_NOT_PERMITTED"
+        5 -> "INSUFFICIENT_AUTH"
         8 -> "CONN_TIMEOUT"
+        15 -> "INSUFFICIENT_ENCRYPTION"
         19 -> "PEER_TERMINATED"
         22 -> "LOCAL_HOST_TERMINATED"
         34 -> "LMP_RESPONSE_TIMEOUT"

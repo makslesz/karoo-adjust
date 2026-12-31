@@ -38,10 +38,18 @@ object AxsUuids {
     val SRAM_PRIMARY_SERVICE: UUID = sramUuid("0001")
     val DEVICE_DESCRIPTOR_CHAR: UUID = sramUuid("0002")
     val USAGE_RECORD_CHAR: UUID = sramUuid("0003")       // 54B plaintext: shift counter @50, uptime @46..47
-    val MICRO_ADJUST_CHAR: UUID = sramUuid("000a")       // Plaintext protobuf: 23=min, 24=current, 25=max
-    val LIVE_STATE_CHAR: UUID = sramUuid("000b")         // AES-EAX encrypted drivetrain_status
-    val DRIVETRAIN_CONFIG_CHAR: UUID = sramUuid("0025")  // AES-EAX encrypted drivetrain_config
-    val LIVE_STATE_ALT_CHAR: UUID = sramUuid("0054")     // AES-EAX encrypted live state (notifies 0xff)
+    val MICRO_ADJUST_CHAR: UUID = sramUuid("000a")       // Plaintext drivetrain_config: 23=fd_gears, 24=rd_gears, 25=rd_num_trim
+    val LIVE_STATE_CHAR: UUID = sramUuid("000b")         // AES-EAX encrypted drivetrain_status: 20=fd_pos, 21=rd_pos, 22=rd_trim
+    val TIMING_CONFIG_CHAR: UUID = sramUuid("0025")      // AES-EAX encrypted timing/multishift config
+    val LIVE_STATE_ALT_CHAR: UUID = sramUuid("0054")     // AES-EAX encrypted live state alt (notifies 0xff)
+
+    // AXS Bus Tunnel (used by official app after SRAMBond v2 for queries & MicroAdjust)
+    val ADEA_BUS_7726_SERVICE: UUID = UUID.fromString("adee0001-7726-453c-a069-007ea97a0add")
+    val ADEA_BUS_7726_TX_CHAR: UUID = UUID.fromString("adee0002-7726-453c-a069-007ea97a0add")
+    val ADEA_BUS_7726_RX_CHAR: UUID = UUID.fromString("adee0003-7726-453c-a069-007ea97a0add")
+    val ADEA_BUS_7727_SERVICE: UUID = UUID.fromString("adee0001-7727-453c-a069-007ea97a0add")
+    val ADEA_BUS_7727_TX_CHAR: UUID = UUID.fromString("adee0002-7727-453c-a069-007ea97a0add")
+    val ADEA_BUS_7727_RX_CHAR: UUID = UUID.fromString("adee0003-7727-453c-a069-007ea97a0add")
 
     val SRAM_IDENTITY_SERVICE: UUID = sramUuid("fff0")
     val SRAM_IDENTITY_NOTIFY_CHAR: UUID = sramUuid("fff1")
@@ -106,10 +114,16 @@ object AxsUuids {
         SRAM_PRIMARY_SERVICE to "SRAM Primary Service",
         DEVICE_DESCRIPTOR_CHAR to "SRAM Device Descriptor",
         USAGE_RECORD_CHAR to "SRAM Usage Record (shift count / uptime)",
-        MICRO_ADJUST_CHAR to "SRAM MicroAdjust (min/current/max)",
-        LIVE_STATE_CHAR to "SRAM Live State (encrypted drivetrain_status)",
-        DRIVETRAIN_CONFIG_CHAR to "SRAM Drivetrain Config (encrypted)",
+        MICRO_ADJUST_CHAR to "SRAM Drivetrain Config (plaintext: fd/rd gears, maxTrim)",
+        LIVE_STATE_CHAR to "SRAM Live State (encrypted drivetrain_status: gear & trim)",
+        TIMING_CONFIG_CHAR to "SRAM Timing / Multishift Config (encrypted)",
         LIVE_STATE_ALT_CHAR to "SRAM Live State Alt (encrypted)",
+        ADEA_BUS_7726_SERVICE to "AXS Bus Tunnel 7726 Service",
+        ADEA_BUS_7726_TX_CHAR to "AXS Bus Tunnel 7726 TX (W,WNR)",
+        ADEA_BUS_7726_RX_CHAR to "AXS Bus Tunnel 7726 Status/RX (N)",
+        ADEA_BUS_7727_SERVICE to "AXS Bus Tunnel 7727 Service",
+        ADEA_BUS_7727_TX_CHAR to "AXS Bus Tunnel 7727 TX (W,WNR)",
+        ADEA_BUS_7727_RX_CHAR to "AXS Bus Tunnel 7727 Reply RX (N)",
         SRAM_IDENTITY_SERVICE to "SRAM Identity Service",
         SRAM_IDENTITY_NOTIFY_CHAR to "SRAM fff1",
         SRAM_IDENTITY_PROTO_CHAR to "SRAM Identity Protobuf",
@@ -122,6 +136,7 @@ object AxsUuids {
         SRAMBOND_V2_CREATE_BOND_CHAR to "SRAMBond v2 Create-Bond",
         NORDIC_DFU_SERVICE to "Nordic Secure DFU [DO NOT WRITE]",
         BUTTONLESS_DFU_CONTROL_POINT to "Buttonless DFU Control Point [DO NOT WRITE]",
+        LEGACY_DFU_CONTROL_POINT to "Legacy DFU Control Point [DO NOT WRITE]",
     )
 
     /** Known SRAM AXS product IDs from `d905fe56`. */

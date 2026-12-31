@@ -42,7 +42,7 @@ Download the latest release APK from the **[Releases page](https://github.com/ma
 3. Wake your bike (bounce it or tap a shifter), tap **Scan for AXS**, and select your rear derailleur.
 4. Hold the physical **AXS button** on your rear derailleur until the green LED blinks, then tap **Pair Derailleur**.
 
-> **Note:** Opening the official SRAM AXS phone app later rotates the derailleur's BLE bond key. If that happens, tap the **⚙** icon in the top-right corner of **AXS Adjust** and tap **Re-pair Derailleur** (takes 5 seconds).
+> **Note:** Pairing Karoo Adjust mints a new BLE bond key on the derailleur, so if you later reauthorize the derailleur in the official SRAM AXS phone app, that re-pairing rotates the key back to your phone. Simply tap the **⚙** icon in the top-right corner of **AXS Adjust** and tap **Re-pair Derailleur** (takes 5 seconds).
 
 ---
 

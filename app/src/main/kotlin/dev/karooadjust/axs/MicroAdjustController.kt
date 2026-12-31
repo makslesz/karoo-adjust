@@ -6,7 +6,6 @@ import dev.karooadjust.storage.DeviceStore
 import dev.karooadjust.storage.SavedDerailleur
 import io.hammerhead.karooext.KarooSystemService
 import io.hammerhead.karooext.models.InRideAlert
-import io.hammerhead.karooext.models.PlayBeepPattern
 import io.hammerhead.karooext.models.ReleaseBluetooth
 import io.hammerhead.karooext.models.RequestBluetooth
 import kotlinx.coroutines.CoroutineScope
@@ -43,11 +42,6 @@ data class AdjustUiState(
     /** True when `d905000b` BLE notifications are active and pushing live trim updates automatically. */
     val isAutoRefreshing: Boolean = false,
 )
-
-enum class MicroAdjustDirection {
-    OUTBOARD,
-    INBOARD,
-}
 
 /**
  * Central state coordinator bridging SRAM AXS BLE, DataStore persistence,
@@ -511,96 +505,6 @@ class MicroAdjustController(
         }
     }
 
-    /**
-     * Called from data field taps, full-screen adjuster buttons, or AXS Bonus Actions.
-     */
-    fun stepMicroAdjust(direction: MicroAdjustDirection) {
-        scope.launch {
-            opMutex.withLock {
-                val ready = if (bleClient.linkState.value == BleLinkState.READY) {
-                    true
-                } else {
-                    connectAndReadLocked()
-                }
-                if (!ready) {
-                    notifyRide(
-                        detail = "RD not connected — wake bike & retry",
-                        isError = true,
-                    )
-                    playBeep(isError = true)
-                    return@withLock
-                }
-
-                val deviceKey = _state.value.savedDevice?.deviceKeyBytes
-                // Always read current position fresh from encrypted d905000b before computing target
-                val current = bleClient.readMicroAdjust(deviceKey) ?: _state.value.microAdjust
-                if (current != null) {
-                    deviceStore.saveMicroAdjust(current)
-                    _state.update { it.copy(microAdjust = current) }
-                }
-
-                if (deviceKey == null) {
-                    val posText = current?.let { "${it.current} / ${it.max}" } ?: "--"
-                    val msg = "Pair (SRAMBond) first to adjust (Trim $posText)"
-                    _state.update { it.copy(statusMessage = msg) }
-                    notifyRide(detail = "Pair SRAMBond first", isError = true)
-                    playBeep(isError = true)
-                    scheduleIdleDisconnect()
-                    return@withLock
-                }
-
-                if (current == null) {
-                    notifyRide(detail = "Could not read d905000a", isError = true)
-                    playBeep(isError = true)
-                    return@withLock
-                }
-
-                val target = when (direction) {
-                    MicroAdjustDirection.OUTBOARD -> current.current - 1
-                    MicroAdjustDirection.INBOARD -> current.current + 1
-                }
-                if (target !in current.min..current.max) {
-                    val limitLabel = if (direction == MicroAdjustDirection.OUTBOARD) "Min" else "Max"
-                    _state.update { it.copy(statusMessage = "$limitLabel limit reached (${current.current}/${current.max})") }
-                    notifyRide(detail = "$limitLabel limit (${current.current}/${current.max})", isError = true)
-                    playBeep(isError = true)
-                    scheduleIdleDisconnect()
-                    return@withLock
-                }
-
-                _state.update {
-                    it.copy(
-                        isBusy = true,
-                        statusMessage = "Adjusting ${current.current} → $target…",
-                    )
-                }
-                val writeResult = bleClient.writeMicroAdjust(deviceKey, target)
-                writeResult.confirmedState?.let { confirmed ->
-                    deviceStore.saveMicroAdjust(confirmed)
-                }
-                _state.update {
-                    it.copy(
-                        isBusy = false,
-                        microAdjust = writeResult.confirmedState ?: it.microAdjust,
-                        statusMessage = writeResult.detail,
-                    )
-                }
-                if (writeResult.success) {
-                    val after = writeResult.confirmedState
-                    notifyRide(
-                        detail = "${current.current} → ${after?.current ?: target} / ${current.max}",
-                        isError = false,
-                    )
-                    playBeep(direction = direction)
-                } else {
-                    notifyRide(detail = writeResult.detail, isError = true)
-                    playBeep(isError = true)
-                }
-                scheduleIdleDisconnect()
-            }
-        }
-    }
-
     fun disconnectNow() {
         idleDisconnectJob?.cancel()
         idleDisconnectJob = null
@@ -649,27 +553,6 @@ class MicroAdjustController(
                 textColor = R.color.alert_text,
             ),
         )
-    }
-
-    private fun playBeep(direction: MicroAdjustDirection? = null, isError: Boolean = false) {
-        val ks = karooSystem ?: return
-        if (!ks.connected) return
-        val tones = when {
-            isError -> listOf(
-                PlayBeepPattern.Tone(320, 120),
-                PlayBeepPattern.Tone(null, 60),
-                PlayBeepPattern.Tone(240, 180),
-            )
-            direction == MicroAdjustDirection.INBOARD -> listOf(
-                PlayBeepPattern.Tone(660, 70),
-                PlayBeepPattern.Tone(880, 90),
-            )
-            else -> listOf(
-                PlayBeepPattern.Tone(880, 70),
-                PlayBeepPattern.Tone(660, 90),
-            )
-        }
-        ks.dispatch(PlayBeepPattern(tones))
     }
 
     companion object {

@@ -227,7 +227,7 @@ object ProtobufCodec {
     }
 
     /**
-     * Decodes decrypted `d9050025` `drivetrain_config` protobuf:
+     * Decodes plaintext `d905000a` `drivetrain_config` protobuf:
      *   field 23 = fd_num_gears, field 24 = rd_num_gears, field 25 = rd_num_trim
      */
     fun decodeDrivetrainConfig(plaintext: ByteArray): DrivetrainConfig? {

@@ -64,20 +64,23 @@ Subscribing to `d905000b` CCCD (`0x01 0x00`) delivers a state-change notificatio
 
 Two hardware experiments proved how active MicroAdjust writes work on Force AXS firmware `2.55.8`:
 
-1. **Direct writes to `d905000b` are rejected by firmware:**
-   Even immediately inside the same freshly-bonded `SRAMBond v1` connection (9 seconds after `FINALIZE 0x73`), both trim-only (`f22`, 35 B) and full `drivetrain_status` (`f20/f21/f22`, 41 B) AES-128-EAX writes have their `ATT_PREPARE_WRITE` chunks accepted, then fail at `ATT_EXECUTE_WRITE` with **`ATT status = 3 (GATT_WRITE_NOT_PERMITTED)`**.
+1. **Direct writes to `d905000b` are rejected under unauthenticated and `SRAMBond v1` sessions:**
+   Even immediately inside the same freshly-bonded `SRAMBond v1` connection (9 seconds after `FINALIZE 0x73`), both trim-only (`f22`, 35 B) and full `drivetrain_status` (`f20/f21/f22`, 41 B) AES-128-EAX writes have their `ATT_PREPARE_WRITE` chunks accepted, then fail at `ATT_EXECUTE_WRITE` with **`ATT status = 3 (GATT_WRITE_NOT_PERMITTED)`** (matching a Nordic SoftDevice write-authorization callback rejecting the commit, not a chunking/MTU bug). Because the official app ignores `d905000b`, direct writes are likely disabled on FW `2.55.8`, though gating on a `SRAMBond v2` session or `d905ee53` token handshake has not been strictly disproven.
 2. **Official SRAM AXS app uses `SRAMBond v2` + the `adee0001` bus tunnel:**
-   PacketLogger HCI traces of the official iOS SRAM AXS app connecting and stepping MicroAdjust (`12 → 11 → 12 → 13 → 12`) revealed:
+   PacketLogger HCI traces of the official iOS SRAM AXS app reconnecting and stepping MicroAdjust (`12 → 11 → 12 → 13 → 12`) revealed:
    - The app never reads or writes `d905000b` or `d905000a`.
-   - On connect, it authenticates using **`SRAMBond v2`** (`d905ee58`):
-     - `d905ee5a` (KEX): 16 B client ↔ 16 B derailleur
-     - `d905ee59` (Challenge): 12 B client ↔ 12 B derailleur
+   - On reconnect, it authenticates using **`SRAMBond v2`** (`d905ee58`):
+     - `d905ee5a` `[W,N]` (KEX): 16 B client ↔ 16 B derailleur
+     - `d905ee59` `[W,N]` (Challenge): 12 B client ↔ 12 B derailleur
+     - (`d905ee5b` `[R]` was not touched during reconnect; a fresh pairing-mode capture has not yet been taken.)
+   - Mutual key invalidation observed: running `SRAMBond v1` (`d905ee52`) on Karoo forced the iOS SRAM AXS app to prompt for physical AXS-button reauthorization, and completing that reauthorization invalidated Karoo's `SRAMBond v1` `deviceKey` (causing `d905000b` AES-EAX tag mismatch). This is strong evidence that v1 and v2 share a single persistent key slot.
    - All subsequent queries and MicroAdjust commands travel over SRAM's second vendor bus family:
-     - `adee0001-7726-453c-a069-007ea97a0add`: `adee0002` (`[W, WNR]` TX) and `adee0003` (`[N]` RX)
-     - `adee0001-7727-453c-a069-007ea97a0add`: `adee0003` (`[N]` RX replies)
-   - Transport framing uses 20-byte MTU chunking with node addressing (`0xFC` = App, `0x81` = Rear Derailleur, `0x80` = Front Derailleur, matching node IDs in `d9050002`):
+     - `adee0001-7726-453c-a069-007ea97a0add`: `adee0002` (`[W, WNR]` TX) and `adee0003` (`[N]` RX status/ACKs & startup replies)
+     - `adee0001-7727-453c-a069-007ea97a0add`: `adee0002` (`[W, WNR]`, unused in captures) and `adee0003` (`[N]` RX MicroAdjust replies)
+   - Observed transport framing (consistent across all 65 packets in two captures on one 2x12 bike topology `0xFC`/`0x81`/`0x80`, up to 5 packets):
      - Single packet: `00 10 <src> <dst> <encrypted_payload>`
      - Multi-packet (`last = N - 1`): packet 0 is `00 (0x10 | last) <src> <dst> <16 B>`, packet `k` (`1..last`) is `(0x10 | k) <src> <up to 18 B>`.
-   - Each MicroAdjust step sends a 26-byte encrypted payload (`0xFC → 0x81`) to `adee0002-7726`, receiving a 26-byte encrypted reply on `adee0003-7727` and a 16-byte notification on `adee0003-7726`.
+     - Note: whether leading `0x00` and the `0x1_` high nibble are fixed constants or channel/version fields has not yet been tested across other topologies.
+   - Each MicroAdjust step sends a 26-byte encrypted payload (`0xFC → 0x81`) to `adee0002-7726`, receiving a 26-byte encrypted reply on `adee0003-7727` and a 16-byte status/ACK notification on `adee0003-7726`.
 
 Because the `SRAMBond v2` session KDF, `adee0001` compact AEAD cipher, and inner command payloads are proprietary and undocumented, **Karoo Adjust** intentionally operates as a safe, zero-risk **live MicroAdjust monitor** until an official API or public specification for `SRAMBond v2` + `adee0001` becomes available.

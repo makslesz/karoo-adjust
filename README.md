@@ -52,7 +52,7 @@ You don't need to leave your ride recording to check MicroAdjust:
 
 1. On your Karoo, open **Profiles** → choose your ride profile → **Data Pages**.
 2. Either add a field to an existing page or tap **Add Page** and pick a **1-field full-page layout** for a dedicated MicroAdjust screen.
-3. Choose **AXS MicroAdjust** (under the **AXS MicroAdjust** extension).
+3. Choose **ADJUST** (under the **AXS MicroAdjust** extension).
 4. During a ride, swipe to that page — it connects automatically and updates live as you trim with your shifters. Tap anywhere on the field to wake/refresh on demand.
 5. *(Optional)* In Karoo's **AXS Bonus Actions**, you can also map **Open AXS Trim View** or **Refresh AXS Trim** to a bonus button.
 

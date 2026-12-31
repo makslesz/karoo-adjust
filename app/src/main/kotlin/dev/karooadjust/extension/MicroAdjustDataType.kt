@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.util.TypedValue
+import android.view.Gravity
 import android.widget.RemoteViews
 import dev.karooadjust.R
 import dev.karooadjust.axs.AdjustUiState
@@ -26,17 +27,15 @@ import kotlinx.coroutines.launch
 import timber.log.Timber
 
 /**
- * Glanceable Karoo ride data field for SRAM AXS MicroAdjust.
+ * Karoo-native ride data field (`ADJUST`) for SRAM AXS MicroAdjust.
  *
- * Adapts automatically to ANY Karoo ride-page layout (`config.gridSize`):
- *  - **Full-page / half-page** (`gridSize.second >= 25`, e.g. a dedicated 1-field ride page):
- *    giant trim counter, directional offset badge, crisp 29-point dotted scale, and tap-to-refresh.
- *  - **Wide strip** (`gridSize.first >= 40`): bold `12/29` + offset + full-width dotted scale.
- *  - **Compact tile** (`gridSize.first < 40`): bold `12/29` + compact dotted scale.
+ * Matches Karoo's native field typography, alignment (`config.alignment`), and day/night colors,
+ * displaying crisp `12/29` trim numbers with a discrete dotted scale underneath:
+ *  - **Full-page** (`gridSize.second >= 40`): dedicated ride page with large `12/29` + dotted scale.
+ *  - **Wide strip** (`gridSize.first >= 40`): native `ADJUST` header + aligned `12/29` + dot bar.
+ *  - **Compact tile** (`gridSize.first < 40`): native `ADJUST` header + aligned `12/29` + compact dot bar.
  *
- * Tapping anywhere on the field triggers an immediate BLE refresh/reconnect without leaving
- * the ride screen. Deliberately omits `DataType.Field.SINGLE` so Karoo never overlaps a
- * duplicate numeric text on top of our layout, and paces renders to ~1s to match Karoo's throttle.
+ * Tapping anywhere on the field triggers an immediate BLE refresh/reconnect without leaving the ride.
  */
 class MicroAdjustDataType(
     private val appContext: Context,
@@ -46,13 +45,13 @@ class MicroAdjustDataType(
 
     private data class RenderModel(
         val trim: MicroAdjustState?,
-        val statusLabel: String,
+        val valueText: String,
         val hintLabel: String,
     )
 
     override fun startView(context: Context, config: ViewConfig, emitter: ViewEmitter) {
         val isFullPage = config.gridSize.second >= 40
-        Timber.d("MicroAdjustDataType startView: grid=${config.gridSize} view=${config.viewSize} preview=${config.preview}")
+        Timber.d("MicroAdjustDataType startView: grid=${config.gridSize} view=${config.viewSize} text=${config.textSize} align=${config.alignment} preview=${config.preview}")
 
         emitter.onNext(UpdateGraphicConfig(showHeader = !isFullPage && config.gridSize.second > 12))
         emitter.onNext(ShowCustomStreamState("", null))
@@ -60,8 +59,8 @@ class MicroAdjustDataType(
         if (config.preview) {
             val sample = RenderModel(
                 trim = MicroAdjustState(min = 1, current = 12, max = 29),
-                statusLabel = "LIVE",
-                hintLabel = "AUTO-UPDATES ON TRIM",
+                valueText = "12/29",
+                hintLabel = "LIVE • TAP TO REFRESH",
             )
             emitter.updateView(render(context, sample, config))
             return
@@ -86,23 +85,22 @@ class MicroAdjustDataType(
             state.linkState == BleLinkState.DISCOVERING ||
             state.isBusy
         val isLive = state.linkState == BleLinkState.READY
+        val trim = state.microAdjust
 
-        val status = when {
-            state.savedDevice == null || !state.savedDevice.isBonded -> "SETUP"
-            isLive && state.isAutoRefreshing -> "LIVE"
-            isLive -> "LINKED"
-            isConnecting -> "LINKING…"
-            else -> "TAP"
+        val valueText = when {
+            trim != null -> "${trim.current}/${trim.max}"
+            isConnecting -> "…"
+            else -> "--"
         }
         val hint = when {
             state.savedDevice == null || !state.savedDevice.isBonded -> "OPEN AXS ADJUST TO PAIR"
-            isLive && state.isAutoRefreshing -> "AUTO-UPDATES • TAP TO REFRESH"
-            isConnecting -> "CONNECTING TO DERAILLEUR…"
+            isLive && state.isAutoRefreshing -> "LIVE • TAP TO REFRESH"
+            isConnecting -> "CONNECTING…"
             else -> "TAP TO REFRESH"
         }
         return RenderModel(
-            trim = state.microAdjust,
-            statusLabel = status,
+            trim = trim,
+            valueText = valueText,
             hintLabel = hint,
         )
     }
@@ -113,6 +111,11 @@ class MicroAdjustDataType(
         val isDark = (viewContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         val trim = model.trim
+        val gravity = when (config.alignment) {
+            ViewConfig.Alignment.LEFT -> Gravity.START
+            ViewConfig.Alignment.CENTER -> Gravity.CENTER_HORIZONTAL
+            ViewConfig.Alignment.RIGHT -> Gravity.END
+        }
 
         val fieldWidthPx = config.viewSize.first.takeIf { it > 0 } ?: if (isWide) 440 else 220
 
@@ -120,18 +123,16 @@ class MicroAdjustDataType(
             isFullPage -> {
                 val dotBmp = TrimDotBitmapRenderer.renderDotBar(
                     trim = trim,
-                    widthPx = (fieldWidthPx - 36).coerceIn(220, 440),
+                    widthPx = (fieldWidthPx - 40).coerceIn(220, 440),
                     heightPx = 56,
                     isDarkTheme = isDark,
                     compact = false,
                 )
-                val valueSp = if (config.gridSize.second >= 50) 72f else 56f
+                val valueSp = if (config.gridSize.second >= 50) 64f else 52f
                 RemoteViews(appContext.packageName, R.layout.widget_microadjust_full).apply {
-                    setTextViewText(R.id.txt_trim_status, "AXS MICROADJUST • ${model.statusLabel}")
-                    setTextViewText(R.id.txt_trim_value, trim?.current?.toString() ?: "--")
+                    setTextViewText(R.id.txt_trim_status, "ADJUST")
+                    setTextViewText(R.id.txt_trim_value, model.valueText)
                     setTextViewTextSize(R.id.txt_trim_value, TypedValue.COMPLEX_UNIT_SP, valueSp)
-                    setTextViewText(R.id.txt_trim_max, trim?.let { "/${it.max}" } ?: "")
-                    setTextViewText(R.id.txt_trim_offset, trim?.offsetLabel ?: "")
                     setTextViewText(R.id.txt_trim_center, (trim?.center ?: 15).toString())
                     setTextViewText(R.id.txt_trim_hint, model.hintLabel)
                     setImageViewBitmap(R.id.img_trim_dots, dotBmp)
@@ -143,17 +144,20 @@ class MicroAdjustDataType(
                 val isTallStrip = config.gridSize.second >= 24
                 val dotBmp = TrimDotBitmapRenderer.renderDotBar(
                     trim = trim,
-                    widthPx = (fieldWidthPx - 24).coerceIn(220, 440),
-                    heightPx = if (isTallStrip) 50 else 36,
+                    widthPx = (fieldWidthPx - 28).coerceIn(220, 440),
+                    heightPx = if (isTallStrip) 48 else 36,
                     isDarkTheme = isDark,
                     compact = false,
                 )
-                val valueSp = if (isTallStrip) 38f else (config.textSize * 0.56f).coerceIn(20f, 30f)
+                val valueSp = if (isTallStrip) {
+                    (config.textSize * 0.90f).coerceIn(34f, 52f)
+                } else {
+                    (config.textSize * 0.78f).coerceIn(26f, 40f)
+                }
                 RemoteViews(appContext.packageName, R.layout.widget_microadjust).apply {
-                    setTextViewText(R.id.txt_trim_value, trim?.let { "${it.current}/${it.max}" } ?: "--")
+                    setTextViewText(R.id.txt_trim_value, model.valueText)
                     setTextViewTextSize(R.id.txt_trim_value, TypedValue.COMPLEX_UNIT_SP, valueSp)
-                    setTextViewText(R.id.txt_trim_offset, trim?.offsetLabel ?: "")
-                    setTextViewText(R.id.txt_trim_status, model.statusLabel)
+                    setInt(R.id.txt_trim_value, "setGravity", gravity)
                     setImageViewBitmap(R.id.img_trim_dots, dotBmp)
                     setOnClickPendingIntent(R.id.widget_root, refreshPendingIntent())
                 }
@@ -162,16 +166,16 @@ class MicroAdjustDataType(
             else -> {
                 val dotBmp = TrimDotBitmapRenderer.renderDotBar(
                     trim = trim,
-                    widthPx = (fieldWidthPx - 16).coerceIn(130, 240),
-                    heightPx = 28,
+                    widthPx = (fieldWidthPx - 20).coerceIn(130, 240),
+                    heightPx = 30,
                     isDarkTheme = isDark,
                     compact = true,
                 )
-                val valueSp = (config.textSize * 0.58f).coerceIn(18f, 26f)
+                val valueSp = (config.textSize * 0.74f).coerceIn(22f, 34f)
                 RemoteViews(appContext.packageName, R.layout.widget_microadjust_compact).apply {
-                    setTextViewText(R.id.txt_trim_value, trim?.let { "${it.current}/${it.max}" } ?: "--")
+                    setTextViewText(R.id.txt_trim_value, model.valueText)
                     setTextViewTextSize(R.id.txt_trim_value, TypedValue.COMPLEX_UNIT_SP, valueSp)
-                    setTextViewText(R.id.txt_trim_status, model.statusLabel)
+                    setInt(R.id.txt_trim_value, "setGravity", gravity)
                     setImageViewBitmap(R.id.img_trim_dots, dotBmp)
                     setOnClickPendingIntent(R.id.widget_root, refreshPendingIntent())
                 }

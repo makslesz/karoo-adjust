@@ -27,6 +27,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
@@ -36,6 +39,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class ScannedAxsDevice(
     val address: String,
@@ -43,7 +47,22 @@ data class ScannedAxsDevice(
     val serial: String?,
     val rssi: Int,
     val hasSramCompanyId: Boolean,
+    val isConnectable: Boolean = true,
+    val advertisedServices: List<String> = emptyList(),
     val lastSeenMs: Long = System.currentTimeMillis(),
+)
+
+data class ConnectResult(
+    val success: Boolean,
+    val detail: String,
+    val lastGattStatus: Int? = null,
+    val serviceCount: Int = 0,
+)
+
+data class MicroAdjustWriteResult(
+    val success: Boolean,
+    val confirmedState: MicroAdjustState?,
+    val detail: String,
 )
 
 data class AxsSnapshot(
@@ -67,8 +86,13 @@ enum class BleLinkState {
 /**
  * Coroutine-serialized Android BLE GATT client tailored for SRAM AXS components.
  *
- * Designed for Karoo 3 (Android 12 / API 31) and Karoo 2 (Android 8.1 / API 27)
- * while cleanly supporting Android 13+ APIs as well.
+ * Key Android 12 / Nordic nRF52 reliability details handled here:
+ *  - Caches and connects using the live [BluetoothDevice] from [ScanResult] (so the stack
+ *    knows its Random Static address type rather than assuming Public via getRemoteDevice).
+ *  - Runs a brief scan-before-connect when no fresh ScanResult is cached.
+ *  - Waits briefly after stopping BLE scans before calling connectGatt (avoids GATT status 133).
+ *  - Runs discoverServices() BEFORE optional requestMtu(247) so MTU negotiation cannot block discovery.
+ *  - Retries transient GATT errors (133 / 8 / 62) with clean gatt.close() between attempts.
  */
 class AxsBleClient(private val context: Context) {
 
@@ -81,18 +105,34 @@ class AxsBleClient(private val context: Context) {
     private val _linkState = MutableStateFlow(BleLinkState.DISCONNECTED)
     val linkState: StateFlow<BleLinkState> = _linkState.asStateFlow()
 
+    private val _debugLogs = MutableStateFlow<List<String>>(emptyList())
+    val debugLogs: StateFlow<List<String>> = _debugLogs.asStateFlow()
+
     private val gattMutex = Mutex()
     private var gatt: BluetoothGatt? = null
     private var connectedAddress: String? = null
 
-    @Volatile private var pendingConnect: CompletableDeferred<Boolean>? = null
-    @Volatile private var pendingDiscover: CompletableDeferred<Boolean>? = null
+    /** Live BluetoothDevice objects seen in recent BLE scans (preserves Random Static address type). */
+    private val scannedDeviceCache = ConcurrentHashMap<String, Pair<BluetoothDevice, Long>>()
+
+    @Volatile private var pendingConnect: CompletableDeferred<Pair<Boolean, Int>>? = null
+    @Volatile private var pendingDiscover: CompletableDeferred<Pair<Boolean, Int>>? = null
     @Volatile private var pendingMtu: CompletableDeferred<Int>? = null
     @Volatile private var pendingRead: CompletableDeferred<Pair<UUID, ByteArray?>>? = null
     @Volatile private var pendingWrite: CompletableDeferred<Pair<UUID, Int>>? = null
     @Volatile private var pendingDescriptorWrite: CompletableDeferred<Int>? = null
 
     private val notificationChannels = mutableMapOf<UUID, Channel<ByteArray>>()
+
+    private fun logBle(msg: String) {
+        Timber.i("[AXS-BLE] %s", msg)
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        _debugLogs.update { prev -> (prev + "$ts $msg").takeLast(40) }
+    }
+
+    fun clearLogs() {
+        _debugLogs.value = emptyList()
+    }
 
     fun hasBlePermissions(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -114,10 +154,16 @@ class AxsBleClient(private val context: Context) {
      */
     @SuppressLint("MissingPermission")
     fun scanSramDevices(): Flow<ScannedAxsDevice> = callbackFlow {
-        val scanner = adapter?.bluetoothLeScanner
+        val btAdapter = adapter
+        val scanner = btAdapter?.bluetoothLeScanner
+        if (btAdapter == null || !btAdapter.isEnabled) {
+            logBle("Scan aborted: Bluetooth adapter disabled")
+            close(IllegalStateException("Bluetooth is turned off"))
+            return@callbackFlow
+        }
         if (scanner == null || !hasBlePermissions()) {
-            Timber.w("BLE scanner unavailable or permissions missing")
-            close()
+            logBle("Scan aborted: scanner unavailable or permissions missing")
+            close(IllegalStateException("BLE permissions missing"))
             return@callbackFlow
         }
 
@@ -131,7 +177,7 @@ class AxsBleClient(private val context: Context) {
             }
 
             override fun onScanFailed(errorCode: Int) {
-                Timber.e("BLE scan failed: errorCode=$errorCode")
+                logBle("Scan failed: errorCode=$errorCode")
                 close(IllegalStateException("BLE scan failed (code $errorCode)"))
             }
         }
@@ -140,11 +186,11 @@ class AxsBleClient(private val context: Context) {
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
 
-        Timber.i("Starting SRAM AXS BLE scan")
+        logBle("Starting BLE scan (adapter enabled=${btAdapter.isEnabled})")
         scanner.startScan(null, settings, callback)
 
         awaitClose {
-            Timber.i("Stopping SRAM AXS BLE scan")
+            logBle("Stopping BLE scan")
             runCatching { scanner.stopScan(callback) }
         }
     }
@@ -156,12 +202,26 @@ class AxsBleClient(private val context: Context) {
         val name = record?.deviceName ?: result.device.name ?: ""
         val nameLooksSram = name.startsWith("SRAM", ignoreCase = true) ||
             name.contains("AXS", ignoreCase = true)
+        val services = record?.serviceUuids?.map { AxsUuids.shortLabel(it.uuid) } ?: emptyList()
         val hasSramService = record?.serviceUuids?.any { parcelUuid ->
             val u = parcelUuid.uuid
             u == AxsUuids.SRAM_DEVICE_SERVICE || u == AxsUuids.SRAM_PRIMARY_SERVICE || AxsUuids.isSramVendorUuid(u)
         } == true
 
         if (!hasCompanyId && !nameLooksSram && !hasSramService) return null
+
+        val connectable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            result.isConnectable
+        } else {
+            true
+        }
+
+        val now = System.currentTimeMillis()
+        val prev = scannedDeviceCache[result.device.address]
+        scannedDeviceCache[result.device.address] = result.device to now
+        if (prev == null) {
+            logBle("Found '$name' ${result.device.address} rssi=${result.rssi} conn=$connectable svcs=$services")
+        }
 
         val serial = Regex("^SRAM\\s+(\\d+)$", RegexOption.IGNORE_CASE)
             .find(name.trim())
@@ -174,23 +234,82 @@ class AxsBleClient(private val context: Context) {
             serial = serial,
             rssi = result.rssi,
             hasSramCompanyId = hasCompanyId,
+            isConnectable = connectable,
+            advertisedServices = services,
+            lastSeenMs = now,
         )
+    }
+
+    /**
+     * Scans briefly for a specific BLE address so the Bluetooth controller refreshes
+     * its Random Static address type and verifies the peripheral is awake & connectable.
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun scanForDevice(address: String, timeoutMs: Long = 6_000L): Pair<BluetoothDevice?, Boolean> {
+        val btAdapter = adapter ?: return null to false
+        val scanner = btAdapter.bluetoothLeScanner ?: return null to false
+        if (!btAdapter.isEnabled || !hasBlePermissions()) return null to false
+
+        logBle("Pre-connect scan for $address (${timeoutMs}ms)…")
+        val found = withTimeoutOrNull(timeoutMs) {
+            callbackFlow {
+                val cb = object : ScanCallback() {
+                    override fun onScanResult(callbackType: Int, result: ScanResult) {
+                        if (result.device.address.equals(address, ignoreCase = true)) {
+                            val connectable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                result.isConnectable
+                            } else {
+                                true
+                            }
+                            scannedDeviceCache[address] = result.device to System.currentTimeMillis()
+                            trySend(result.device to connectable)
+                        }
+                    }
+
+                    override fun onScanFailed(errorCode: Int) {
+                        logBle("Pre-connect scan failed code=$errorCode")
+                        close()
+                    }
+                }
+                val settings = ScanSettings.Builder()
+                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .build()
+                scanner.startScan(null, settings, cb)
+                awaitClose { runCatching { scanner.stopScan(cb) } }
+            }.filter { (_, connectable) -> connectable }.firstOrNull()
+        }
+
+        if (found != null) {
+            logBle("Pre-connect hit $address connectable=${found.second}")
+            // Give the Android BLE controller time to finish tearing down the scan
+            delay(350L)
+            return found
+        }
+
+        // Check if we saw it as non-connectable or cached earlier
+        val cached = scannedDeviceCache[address]?.first
+        logBle("Pre-connect scan timed out for $address (cached=${cached != null})")
+        return cached to false
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            Timber.i("GATT connection state change: status=$status newState=$newState")
+            logBle("onConnectionStateChange: status=$status (${gattStatusName(status)}) newState=$newState")
             if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                 _linkState.value = BleLinkState.DISCOVERING
-                pendingConnect?.complete(true)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                pendingConnect?.complete(true to status)
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 _linkState.value = BleLinkState.DISCONNECTED
-                pendingConnect?.complete(false)
-                pendingDiscover?.complete(false)
+                pendingConnect?.complete(false to status)
+                pendingDiscover?.complete(false to status)
                 pendingRead?.complete(UUID(0, 0) to null)
                 pendingWrite?.complete(UUID(0, 0) to status)
                 pendingDescriptorWrite?.complete(status)
                 if (this@AxsBleClient.gatt === gatt) {
+                    synchronized(notificationChannels) {
+                        notificationChannels.values.forEach { it.close() }
+                        notificationChannels.clear()
+                    }
                     runCatching { gatt.close() }
                     this@AxsBleClient.gatt = null
                     connectedAddress = null
@@ -199,14 +318,14 @@ class AxsBleClient(private val context: Context) {
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            Timber.i("GATT services discovered: status=$status count=${gatt.services.size}")
+            logBle("onServicesDiscovered: status=$status (${gattStatusName(status)}) services=${gatt.services.size}")
             val ok = status == BluetoothGatt.GATT_SUCCESS
             if (ok) _linkState.value = BleLinkState.READY
-            pendingDiscover?.complete(ok)
+            pendingDiscover?.complete(ok to status)
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            Timber.d("GATT MTU changed: mtu=$mtu status=$status")
+            logBle("onMtuChanged: mtu=$mtu status=$status")
             pendingMtu?.complete(mtu)
         }
 
@@ -275,70 +394,122 @@ class AxsBleClient(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun connect(address: String, timeoutMs: Long = 15_000L): Boolean = gattMutex.withLock {
+    suspend fun connect(address: String, timeoutMs: Long = 12_000L): ConnectResult = gattMutex.withLock {
         if (connectedAddress == address && gatt != null && _linkState.value == BleLinkState.READY) {
-            return@withLock true
+            return@withLock ConnectResult(true, "Already connected", 0, gatt?.services?.size ?: 0)
         }
         closeLocked()
 
-        val btAdapter = adapter ?: throw IllegalStateException("Bluetooth adapter unavailable")
-        if (!hasBlePermissions()) throw SecurityException("Missing BLE permissions")
+        val btAdapter = adapter
+            ?: return@withLock ConnectResult(false, "Bluetooth adapter unavailable")
+        if (!btAdapter.isEnabled) {
+            logBle("Connect aborted: Bluetooth adapter disabled")
+            return@withLock ConnectResult(false, "Bluetooth is OFF on Karoo")
+        }
+        if (!hasBlePermissions()) {
+            return@withLock ConnectResult(false, "Missing BLE permissions")
+        }
 
-        val device = btAdapter.getRemoteDevice(address)
-        _linkState.value = BleLinkState.CONNECTING
-        val connectDef = CompletableDeferred<Boolean>()
-        pendingConnect = connectDef
+        var lastError = "Connection failed"
+        var lastStatus: Int? = null
 
-        val newGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-            ?: run {
+        for (attempt in 1..3) {
+            if (attempt > 1) {
+                logBle("Retry attempt $attempt/3 for $address…")
+                delay(700L)
+            }
+
+            // Ensure we have a fresh ScanResult BluetoothDevice so the stack knows its Random Static address type
+            val cachedEntry = scannedDeviceCache[address]
+            val cacheFresh = cachedEntry != null && (System.currentTimeMillis() - cachedEntry.second) < 10_000L
+            val device: BluetoothDevice = if (cacheFresh && attempt == 1) {
+                // Brief settle delay in case user just stopped an active UI scan
+                delay(300L)
+                cachedEntry!!.first
+            } else {
+                val (scannedDev, _) = scanForDevice(address, timeoutMs = 6_000L)
+                scannedDev ?: btAdapter.getRemoteDevice(address)
+            }
+
+            _linkState.value = BleLinkState.CONNECTING
+            val connectDef = CompletableDeferred<Pair<Boolean, Int>>()
+            pendingConnect = connectDef
+
+            logBle("Attempt $attempt: connectGatt(addr=$address, autoConnect=false, TRANSPORT_LE)")
+            val newGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            if (newGatt == null) {
                 _linkState.value = BleLinkState.DISCONNECTED
                 pendingConnect = null
-                return@withLock false
+                lastError = "connectGatt returned null"
+                continue
             }
-        gatt = newGatt
-        connectedAddress = address
+            gatt = newGatt
+            connectedAddress = address
 
-        val connected = try {
-            withTimeout(timeoutMs) { connectDef.await() }
-        } catch (_: TimeoutCancellationException) {
-            false
-        } finally {
-            pendingConnect = null
+            val connectOutcome = try {
+                withTimeout(timeoutMs) { connectDef.await() }
+            } catch (_: TimeoutCancellationException) {
+                logBle("Attempt $attempt: connectGatt timed out after ${timeoutMs}ms")
+                null
+            } finally {
+                pendingConnect = null
+            }
+
+            if (connectOutcome == null || !connectOutcome.first) {
+                lastStatus = connectOutcome?.second
+                lastError = if (connectOutcome == null) {
+                    "Connect timed out (check phone AXS app is closed & RD is awake)"
+                } else {
+                    "GATT connect failed: status=${connectOutcome.second} (${gattStatusName(connectOutcome.second)})"
+                }
+                closeLocked()
+                continue
+            }
+
+            // Brief settle delay before service discovery (helps Android 12 + Nordic BLE)
+            delay(250L)
+
+            val discoverDef = CompletableDeferred<Pair<Boolean, Int>>()
+            pendingDiscover = discoverDef
+            logBle("Attempt $attempt: discoverServices()")
+            if (!newGatt.discoverServices()) {
+                pendingDiscover = null
+                lastError = "discoverServices() returned false"
+                closeLocked()
+                continue
+            }
+
+            val discoverOutcome = try {
+                withTimeout(10_000L) { discoverDef.await() }
+            } catch (_: TimeoutCancellationException) {
+                logBle("Attempt $attempt: discoverServices timed out")
+                null
+            } finally {
+                pendingDiscover = null
+            }
+
+            if (discoverOutcome == null || !discoverOutcome.first) {
+                lastStatus = discoverOutcome?.second
+                lastError = if (discoverOutcome == null) {
+                    "Service discovery timed out"
+                } else {
+                    "Service discovery failed: status=${discoverOutcome.second} (${gattStatusName(discoverOutcome.second)})"
+                }
+                closeLocked()
+                continue
+            }
+
+            val svcCount = newGatt.services.size
+            logBle("Connected & ready: $svcCount services discovered")
+            return@withLock ConnectResult(
+                success = true,
+                detail = "Connected ($svcCount services)",
+                lastGattStatus = 0,
+                serviceCount = svcCount,
+            )
         }
 
-        if (!connected) {
-            closeLocked()
-            return@withLock false
-        }
-
-        // Request larger MTU (helps 48-byte SRAMBond transport blobs arrive unfragmented)
-        val mtuDef = CompletableDeferred<Int>()
-        pendingMtu = mtuDef
-        if (newGatt.requestMtu(247)) {
-            withTimeoutOrNull(2_000L) { mtuDef.await() }
-        }
-        pendingMtu = null
-
-        val discoverDef = CompletableDeferred<Boolean>()
-        pendingDiscover = discoverDef
-        if (!newGatt.discoverServices()) {
-            pendingDiscover = null
-            closeLocked()
-            return@withLock false
-        }
-        val discovered = try {
-            withTimeout(10_000L) { discoverDef.await() }
-        } catch (_: TimeoutCancellationException) {
-            false
-        } finally {
-            pendingDiscover = null
-        }
-
-        if (!discovered) {
-            closeLocked()
-            return@withLock false
-        }
-        true
+        ConnectResult(success = false, detail = lastError, lastGattStatus = lastStatus)
     }
 
     @SuppressLint("MissingPermission")
@@ -400,7 +571,7 @@ class AxsBleClient(private val context: Context) {
             val (uuid, value) = withTimeout(timeoutMs) { def.await() }
             if (uuid == charUuid) value else null
         } catch (_: TimeoutCancellationException) {
-            Timber.w("Timed out reading ${AxsUuids.shortLabel(charUuid)}")
+            logBle("Timed out reading ${AxsUuids.shortLabel(charUuid)}")
             null
         } finally {
             pendingRead = null
@@ -451,14 +622,16 @@ class AxsBleClient(private val context: Context) {
 
         if (!started) {
             pendingWrite = null
+            logBle("writeCharacteristic(${AxsUuids.shortLabel(charUuid)}, ${payload.size}B) returned false (stack busy?)")
             return false
         }
 
         return try {
             val (uuid, status) = withTimeout(timeoutMs) { def.await() }
+            logBle("onCharacteristicWrite(${AxsUuids.shortLabel(uuid)}): status=$status (${gattStatusName(status)})")
             uuid == charUuid && status == BluetoothGatt.GATT_SUCCESS
         } catch (_: TimeoutCancellationException) {
-            Timber.w("Timed out writing ${AxsUuids.shortLabel(charUuid)}")
+            logBle("Timed out writing ${AxsUuids.shortLabel(charUuid)}")
             false
         } finally {
             pendingWrite = null
@@ -503,10 +676,14 @@ class AxsBleClient(private val context: Context) {
                 current.writeDescriptor(cccd)
             }
             if (started) {
-                withTimeoutOrNull(4_000L) { def.await() }
+                val status = withTimeoutOrNull(4_000L) { def.await() }
+                logBle("CCCD ${AxsUuids.shortLabel(charUuid)} enable=$enable status=$status")
+            } else {
+                logBle("writeDescriptor CCCD ${AxsUuids.shortLabel(charUuid)} returned false")
             }
             pendingDescriptorWrite = null
         }
+        if (enable) delay(100L)
         return channel
     }
 
@@ -528,12 +705,20 @@ class AxsBleClient(private val context: Context) {
                     val plaintext = SramBond.decryptFrame(deviceKey, frame)
                     ProtobufCodec.decodeDrivetrainStatus(plaintext)
                 }.onFailure {
-                    Timber.w(it, "Failed decrypting d905000b (key may be stale after phone re-bond)")
+                    logBle("Failed decrypting d905000b: ${it.message}")
                 }.getOrNull()
             }
         } else {
             null
         }
+
+        val config = microAdjustBytes?.let { ProtobufCodec.decodeDrivetrainConfigPlaintext(it) }
+        val liveTrim = ProtobufCodec.combineMicroAdjust(config, status)
+        logBle(
+            "Snapshot: serial=${serialBytes?.let { ProtobufCodec.decodeSerial(it) }} model=$modelId " +
+                "cfg=${config?.totalFront}x${config?.totalRear}(maxTrim=${config?.trimCount}) " +
+                "live=G${status?.gearRear} trim=${status?.trimRear}",
+        )
 
         AxsSnapshot(
             serial = serialBytes?.let { ProtobufCodec.decodeSerial(it)?.toString() },
@@ -541,16 +726,135 @@ class AxsBleClient(private val context: Context) {
             modelName = modelId?.let { AxsUuids.modelName(it) ?: "Model #$it" },
             firmware = fwBytes?.let { ProtobufCodec.decodeFirmwareRecord(it) },
             batteryPercent = batteryBytes?.firstOrNull()?.let { it.toInt() and 0xFF },
-            microAdjust = microAdjustBytes?.let { ProtobufCodec.decodeMicroAdjust(it) },
+            microAdjust = liveTrim,
             usageRecord = usageBytes?.let { ProtobufCodec.decodeUsageRecord(it) },
             drivetrainStatus = status,
         )
     }
 
-    /** Fast single read of plaintext MicroAdjust (`d905000a`). */
-    suspend fun readMicroAdjust(): MicroAdjustState? {
-        val raw = readCharacteristic(AxsUuids.MICRO_ADJUST_CHAR) ?: return null
-        return ProtobufCodec.decodeMicroAdjust(raw)
+    /** Reads live MicroAdjust (`rd_trim` from encrypted `d905000b` + max trim from `d905000a`). */
+    suspend fun readMicroAdjust(deviceKey: ByteArray? = null): MicroAdjustState? = gattMutex.withLock {
+        readLiveMicroAdjustLocked(deviceKey)
+    }
+
+    /** Fast single read of encrypted `d905000b` (`drivetrain_status`: gear + live trim). */
+    suspend fun readLiveDrivetrainStatus(deviceKey: ByteArray): DrivetrainStatus? = gattMutex.withLock {
+        val frame = readCharacteristicLocked(AxsUuids.LIVE_STATE_CHAR) ?: return@withLock null
+        runCatching {
+            ProtobufCodec.decodeDrivetrainStatus(SramBond.decryptFrame(deviceKey, frame))
+        }.onFailure {
+            logBle("Failed decrypting d905000b: ${it.message}")
+        }.getOrNull()
+    }
+
+    /**
+     * Subscribes to `d905000b` (`drivetrain_status`) notifications so the derailleur
+     * pushes an immediate ping whenever the rider shifts or clicks MicroAdjust on the shifters.
+     */
+    suspend fun enableLiveStateNotifications(): Channel<ByteArray>? = gattMutex.withLock {
+        setNotificationsLocked(AxsUuids.LIVE_STATE_CHAR, serviceUuid = null, enable = true)
+    }
+
+    suspend fun disableLiveStateNotifications() = gattMutex.withLock {
+        setNotificationsLocked(AxsUuids.LIVE_STATE_CHAR, serviceUuid = null, enable = false)
+    }
+
+    private suspend fun readLiveMicroAdjustLocked(deviceKey: ByteArray?): MicroAdjustState? {
+        val cfg = readCharacteristicLocked(AxsUuids.MICRO_ADJUST_CHAR)
+            ?.let { ProtobufCodec.decodeDrivetrainConfigPlaintext(it) }
+        if (deviceKey == null) return null
+        val frame = readCharacteristicLocked(AxsUuids.LIVE_STATE_CHAR) ?: return null
+        val status = runCatching {
+            ProtobufCodec.decodeDrivetrainStatus(SramBond.decryptFrame(deviceKey, frame))
+        }.getOrNull() ?: return null
+        return ProtobufCodec.combineMicroAdjust(cfg, status)
+    }
+
+    /** Preferred payload shape once verified on hardware for this session. */
+    @Volatile private var preferredTrimFullMessage: Boolean? = null
+
+    /**
+     * Writes a new MicroAdjust trim step to encrypted `d905000b` (`drivetrain_status`,
+     * properties `[R,W,N]`) sealed with `deviceKey` via AES-128-EAX, then verifies the
+     * change by reading back plaintext `d905000a`.
+     */
+    suspend fun writeMicroAdjust(
+        deviceKey: ByteArray,
+        targetTrim: Int,
+    ): MicroAdjustWriteResult = gattMutex.withLock {
+        val before = readLiveMicroAdjustLocked(deviceKey)
+            ?: return@withLock MicroAdjustWriteResult(false, null, "Could not read current MicroAdjust (d905000b)")
+
+        if (targetTrim !in before.min..before.max) {
+            return@withLock MicroAdjustWriteResult(
+                false,
+                before,
+                "Target $targetTrim outside bounds ${before.min}..${before.max}",
+            )
+        }
+        if (targetTrim == before.current) {
+            return@withLock MicroAdjustWriteResult(true, before, "Already at $targetTrim")
+        }
+
+        // Read current drivetrain_status so full-message fallback preserves exact gearFront & gearRear
+        val currentStatus = readCharacteristicLocked(AxsUuids.LIVE_STATE_CHAR)?.let { frame ->
+            runCatching {
+                ProtobufCodec.decodeDrivetrainStatus(SramBond.decryptFrame(deviceKey, frame))
+            }.getOrNull()
+        }
+
+        suspend fun tryWrite(label: String, plaintext: ByteArray): Pair<Boolean, MicroAdjustState?> {
+            val sealed = SramBond.encryptFrame(deviceKey, plaintext)
+            logBle("Write MicroAdjust ($label) pt=${ByteUtils.bytesToHex(plaintext)} (${sealed.size}B) -> d905000b")
+            val writeOk = writeCharacteristicLocked(
+                charUuid = AxsUuids.LIVE_STATE_CHAR,
+                payload = sealed,
+                serviceUuid = null,
+                withResponse = true,
+            )
+            logBle("Write MicroAdjust ($label) gattOk=$writeOk")
+            if (!writeOk) return false to null
+
+            // Allow derailleur motor/state machine to apply step, then read back d905000b
+            delay(350L)
+            val after = readLiveMicroAdjustLocked(deviceKey)
+            logBle("Readback d905000b after $label: before=${before.current} after=${after?.current}")
+            return (after?.current == targetTrim) to after
+        }
+
+        val tryOrder = when (preferredTrimFullMessage) {
+            true -> listOf(true, false)
+            false -> listOf(false, true)
+            null -> listOf(false, true) // Try minimal field-22-only first, then full status
+        }
+
+        var lastAfter: MicroAdjustState? = before
+        for (useFull in tryOrder) {
+            val plaintext = if (useFull && currentStatus != null) {
+                ProtobufCodec.encodeDrivetrainStatus(currentStatus.copy(trimRear = targetTrim))
+            } else if (!useFull) {
+                ProtobufCodec.encodeDrivetrainTrimOnly(targetTrim)
+            } else {
+                continue
+            }
+            val label = if (useFull) "full-status" else "trim-only"
+            val (moved, after) = tryWrite(label, plaintext)
+            if (after != null) lastAfter = after
+            if (moved) {
+                preferredTrimFullMessage = useFull
+                return@withLock MicroAdjustWriteResult(
+                    success = true,
+                    confirmedState = after,
+                    detail = "Trim ${before.current} -> ${after?.current}/${before.max} ($label)",
+                )
+            }
+        }
+
+        MicroAdjustWriteResult(
+            success = false,
+            confirmedState = lastAfter,
+            detail = "d905000b write did not move trim (stayed ${lastAfter?.current}/${before.max})",
+        )
     }
 
     /**
@@ -569,8 +873,10 @@ class AxsBleClient(private val context: Context) {
 
         suspend fun nextResponse(): ByteArray {
             val notified = withTimeoutOrNull(timeoutMs) { channel.receive() }
-            if (notified != null) return notified
-            // Fallback for stacks that allow plain read
+            if (notified != null) {
+                logBle("SRAMBond notify (${notified.size}B): ${ByteUtils.bytesToHex(notified)}")
+                return notified
+            }
             return readCharacteristicLocked(chr, svc, timeoutMs)
                 ?: throw IllegalStateException(
                     "No response on d905ee52 within ${timeoutMs}ms. Make sure the AXS LED is blinking (pairing mode).",
@@ -590,28 +896,31 @@ class AxsBleClient(private val context: Context) {
                 "Failed writing client DH public key to d905ee52"
             }
 
-            onStep("Waiting for derailleur DH public key…")
-            val devicePublicKey = nextResponse()
-            val sharedSecret = SramBond.computeSharedSecret(privateKey, devicePublicKey)
-
-            onStep("Receiving 48-byte encrypted device key…")
-            var blob = nextResponse()
-            var reads = 1
-            while (blob.size < SramBond.TRANSPORT_BLOB_LENGTH) {
-                if (reads >= 8) {
+            onStep("Waiting for derailleur DH key & bond blob…")
+            // The derailleur streams devicePublicKey(16B) + encryptedKeyBlob(48B) = 64B total.
+            // Over MTU=23, BLE notifications may arrive either split (16 + 20 + 20 + 8) or
+            // coalesced (20 + 20 + 20 + 4), so buffer the stream before slicing.
+            val totalNeeded = SramBond.KEY_LENGTH + SramBond.TRANSPORT_BLOB_LENGTH
+            var stream = ByteArray(0)
+            var reads = 0
+            while (stream.size < totalNeeded) {
+                if (reads >= 10) {
                     throw IllegalStateException(
-                        "Incomplete transport blob (${blob.size}/${SramBond.TRANSPORT_BLOB_LENGTH}B after $reads reads)",
+                        "Incomplete SRAMBond stream (${stream.size}/${totalNeeded}B after $reads packets)",
                     )
                 }
                 val chunk = nextResponse()
-                blob += chunk
+                stream += chunk
                 reads++
+                if (stream.size >= SramBond.KEY_LENGTH && stream.size < totalNeeded) {
+                    onStep("Receiving bond blob (${stream.size - SramBond.KEY_LENGTH}/${SramBond.TRANSPORT_BLOB_LENGTH}B)…")
+                }
             }
 
-            val deviceKey = SramBond.decryptTransportedKey(
-                sharedSecret,
-                blob.copyOfRange(0, SramBond.TRANSPORT_BLOB_LENGTH),
-            )
+            val devicePublicKey = stream.copyOfRange(0, SramBond.KEY_LENGTH)
+            val blob = stream.copyOfRange(SramBond.KEY_LENGTH, totalNeeded)
+            val sharedSecret = SramBond.computeSharedSecret(privateKey, devicePublicKey)
+            val deviceKey = SramBond.decryptTransportedKey(sharedSecret, blob)
 
             onStep("Finalizing bond (0x73)…")
             check(writeCharacteristicLocked(chr, SramBond.FINALIZE_PAYLOAD, svc, withResponse = true)) {
@@ -627,7 +936,7 @@ class AxsBleClient(private val context: Context) {
 
     /**
      * Phase 1 Read-Only GATT Probe: enumerates every service & characteristic, records exact
-     * property flags (highlighting WRITABLE characteristics), and reads all safe readable values.
+     * property flags (highlighting WRITABLE non-DFU characteristics), and reads all safe readable values.
      * NEVER issues any GATT writes.
      */
     suspend fun dumpGattReport(deviceKey: ByteArray?): String = gattMutex.withLock {
@@ -676,7 +985,6 @@ class AxsBleClient(private val context: Context) {
                     } else {
                         sb.appendLine("      raw     : <read failed / not permitted>")
                     }
-                    // Tiny breathing room for the low-power AXS MCU
                     delay(20L)
                 }
             }
@@ -713,22 +1021,53 @@ class AxsBleClient(private val context: Context) {
             AxsUuids.DEVICE_RECORD_CHAR -> ProtobufCodec.decodeFirmwareRecord(bytes)?.let {
                 "FW ${it.versionText} (${it.buildId ?: "no build id"})"
             }
-            AxsUuids.MICRO_ADJUST_CHAR -> ProtobufCodec.decodeMicroAdjust(bytes)?.let {
-                "MicroAdjust current=${it.current} (min=${it.min}, max=${it.max})"
+            AxsUuids.MICRO_ADJUST_CHAR -> ProtobufCodec.decodeDrivetrainConfigPlaintext(bytes)?.let {
+                "DrivetrainConfig: ${it.totalFront}x${it.totalRear}, maxTrim=${it.trimCount}"
             }
             AxsUuids.USAGE_RECORD_CHAR -> ProtobufCodec.decodeUsageRecord(bytes)?.let {
                 "Shifts=${it.shiftCount}, Uptime=${it.uptimeSeconds}s"
             }
-            AxsUuids.LIVE_STATE_CHAR -> if (deviceKey != null) {
-                runCatching {
-                    val pt = SramBond.decryptFrame(deviceKey, bytes)
-                    val st = ProtobufCodec.decodeDrivetrainStatus(pt)
-                    "Decrypted: gearRear=${st?.gearRear}, gearFront=${st?.gearFront}, trimRear=${st?.trimRear} (pt=${ByteUtils.bytesToHex(pt, " ")})"
-                }.getOrElse { "Encrypted (decrypt failed: ${it.message})" }
+            AxsUuids.LIVE_STATE_CHAR -> decodeEncryptedHint(bytes, deviceKey, isLiveState = true)
+            else -> if (AxsUuids.isSramVendorUuid(uuid) && bytes.size >= SramBond.NONCE_LENGTH + SramBond.TAG_LENGTH) {
+                decodeEncryptedHint(bytes, deviceKey, isLiveState = false)
             } else {
-                "Encrypted (${bytes.size}B — bond required to decrypt)"
+                null
             }
-            else -> null
         }
+    }
+
+    private fun decodeEncryptedHint(bytes: ByteArray, deviceKey: ByteArray?, isLiveState: Boolean): String {
+        if (deviceKey == null) {
+            return "Encrypted (${bytes.size}B = 16B nonce + ${bytes.size - 32}B pt + 16B tag — bond to decrypt)"
+        }
+        return runCatching {
+            val pt = SramBond.decryptFrame(deviceKey, bytes)
+            val fields = ProtobufCodec.parse(pt)
+            val fieldSummary = fields?.joinToString(", ") { f ->
+                if (f.varintValue != null) {
+                    "f${f.fieldNumber}=${f.varintValue}"
+                } else {
+                    "f${f.fieldNumber}=0x${ByteUtils.bytesToHex(f.bytesValue ?: ByteArray(0))}"
+                }
+            } ?: "<non-protobuf>"
+            if (isLiveState) {
+                val st = ProtobufCodec.decodeDrivetrainStatus(pt)
+                "DECRYPTED (${pt.size}B): gearRear=${st?.gearRear}, gearFront=${st?.gearFront}, trimRear=${st?.trimRear} | proto=[$fieldSummary] | hex=${ByteUtils.bytesToHex(pt, " ")}"
+            } else {
+                "DECRYPTED (${pt.size}B): proto=[$fieldSummary] | hex=${ByteUtils.bytesToHex(pt, " ")}"
+            }
+        }.getOrElse { "Decrypt failed (${bytes.size}B): ${it.message}" }
+    }
+
+    private fun gattStatusName(status: Int): String = when (status) {
+        0 -> "SUCCESS"
+        8 -> "CONN_TIMEOUT"
+        19 -> "PEER_TERMINATED"
+        22 -> "LOCAL_HOST_TERMINATED"
+        34 -> "LMP_RESPONSE_TIMEOUT"
+        62 -> "CONN_FAIL_ESTABLISH"
+        133 -> "GATT_ERROR_133"
+        257 -> "GATT_FAILURE"
+        else -> "ERR_$status"
     }
 }

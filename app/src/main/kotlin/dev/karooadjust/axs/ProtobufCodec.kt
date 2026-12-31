@@ -17,6 +17,15 @@ data class MicroAdjustState(
     val canStepOutboard: Boolean get() = current > min
     val canStepInboard: Boolean get() = current < max
     val fraction: Float get() = if (max > min) (current - min).toFloat() / (max - min).toFloat() else 0.5f
+    val totalSteps: Int get() = (max - min + 1).coerceAtLeast(1)
+    val center: Int get() = (min + max) / 2
+    val offsetFromCenter: Int get() = current - center
+    val offsetLabel: String
+        get() = when {
+            offsetFromCenter == 0 -> "CENTER"
+            offsetFromCenter < 0 -> "$offsetFromCenter OUT"
+            else -> "+$offsetFromCenter IN"
+        }
 }
 
 data class DrivetrainStatus(
@@ -145,9 +154,27 @@ object ProtobufCodec {
     }
 
     /**
-     * Decodes `d905000a` plaintext MicroAdjust protobuf:
-     *   field 23 = min, field 24 = current, field 25 = max
+     * Decodes `d905000a` plaintext `drivetrain_config` protobuf:
+     *   field 23 = fd_num_gears (1 for 1x, 2 for 2x)
+     *   field 24 = rd_num_gears (e.g. 12 for 12-speed cassette)
+     *   field 25 = rd_num_trim  (total MicroAdjust steps, e.g. 29 on Force/Road AXS, 23 on Transmission)
+     *
+     * Note: Actual LIVE current MicroAdjust step lives in encrypted `d905000b` field 22 (`rd_trim`)!
      */
+    fun decodeDrivetrainConfigPlaintext(payload: ByteArray): DrivetrainConfig? =
+        decodeDrivetrainConfig(payload)
+
+    /**
+     * Builds [MicroAdjustState] from static `d905000a` config (`rd_num_trim` max) and
+     * live encrypted `d905000b` `drivetrain_status` (`rd_trim` current).
+     */
+    fun combineMicroAdjust(config: DrivetrainConfig?, status: DrivetrainStatus?): MicroAdjustState? {
+        val current = status?.trimRear ?: return null
+        val max = config?.trimCount ?: maxOf(29, current)
+        return MicroAdjustState(min = 1, current = current, max = max)
+    }
+
+    /** Legacy helper retained for decoding raw `23/24/25` payloads in tests. */
     fun decodeMicroAdjust(payload: ByteArray): MicroAdjustState? {
         val fields = parse(payload) ?: return null
         val byField = fields.filter { it.wireType == 0 && it.varintValue != null }
@@ -169,6 +196,19 @@ object ProtobufCodec {
 
     fun encodeMicroAdjustCurrentOnly(current: Int): ByteArray =
         encodeVarintFields(listOf(24 to current.toLong()))
+
+    /** Encodes a `drivetrain_status` (`d905000b`) update carrying only `rd_trim` (field 22). */
+    fun encodeDrivetrainTrimOnly(trimRear: Int): ByteArray =
+        encodeVarintFields(listOf(22 to trimRear.toLong()))
+
+    /** Encodes a full `drivetrain_status` (`d905000b`) message preserving current gear positions. */
+    fun encodeDrivetrainStatus(status: DrivetrainStatus): ByteArray {
+        val fields = mutableListOf<Pair<Int, Long>>()
+        status.gearFront?.let { fields += 20 to it.toLong() }
+        status.gearRear?.let { fields += 21 to it.toLong() }
+        status.trimRear?.let { fields += 22 to it.toLong() }
+        return encodeVarintFields(fields)
+    }
 
     /**
      * Decodes decrypted `d905000b` `drivetrain_status` protobuf:

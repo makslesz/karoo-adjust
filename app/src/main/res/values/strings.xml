@@ -3,9 +3,8 @@
     <string name="app_name">AXS Adjust</string>
     <string name="extension_name">AXS MicroAdjust</string>
     <string name="dt_micro_adjust">AXS MicroAdjust</string>
-    <string name="dt_micro_adjust_desc">View and adjust SRAM AXS rear derailleur MicroAdjust trim over BLE</string>
-    <string name="action_outboard">MicroAdjust Outboard (-)</string>
-    <string name="action_inboard">MicroAdjust Inboard (+)</string>
-    <string name="action_open_ui">Open MicroAdjust Screen</string>
+    <string name="dt_micro_adjust_desc">Live SRAM AXS rear derailleur MicroAdjust position and dotted trim scale</string>
+    <string name="action_open_ui">Open AXS Trim View</string>
+    <string name="action_refresh">Refresh AXS Trim</string>
     <string name="alert_title">AXS MicroAdjust</string>
 </resources>

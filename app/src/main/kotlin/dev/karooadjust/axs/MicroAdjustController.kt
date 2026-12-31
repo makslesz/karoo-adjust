@@ -37,14 +37,11 @@ data class AdjustUiState(
     val rearGearFromBle: Int? = null,
     val rearGearFromKaroo: Int? = null,
     val rearGearMaxFromKaroo: Int? = null,
-    val statusMessage: String = "Idle — select a derailleur to connect",
+    val statusMessage: String = "Ready",
     val gattProbeReport: String? = null,
     val gattProbeFilePath: String? = null,
-    /**
-     * Phase 1 safety gate: MicroAdjust BLE write encoding is verified in Phase 0/1
-     * via the on-device GATT probe before enabling active writes.
-     */
-    val writeEnabled: Boolean = false,
+    /** True when `d905000b` BLE notifications are active and pushing live trim updates automatically. */
+    val isAutoRefreshing: Boolean = false,
 )
 
 enum class MicroAdjustDirection {
@@ -70,11 +67,14 @@ class MicroAdjustController(
     @Volatile private var karooSystem: KarooSystemService? = null
     private var scanJob: Job? = null
     private var idleDisconnectJob: Job? = null
+    private var liveNotifyJob: Job? = null
+    private var cachedMaxTrim: Int? = null
     private var btRequested = false
 
     init {
         scope.launch {
             deviceStore.savedDerailleur.collect { saved ->
+                saved?.cachedMicroAdjust?.max?.let { if (cachedMaxTrim == null) cachedMaxTrim = it }
                 _state.update { cur ->
                     cur.copy(
                         savedDevice = saved,
@@ -85,7 +85,16 @@ class MicroAdjustController(
         }
         scope.launch {
             bleClient.linkState.collect { link ->
-                _state.update { it.copy(linkState = link) }
+                if (link == BleLinkState.DISCONNECTED) {
+                    liveNotifyJob?.cancel()
+                    liveNotifyJob = null
+                }
+                _state.update {
+                    it.copy(
+                        linkState = link,
+                        isAutoRefreshing = if (link == BleLinkState.DISCONNECTED) false else it.isAutoRefreshing,
+                    )
+                }
             }
         }
     }
@@ -186,24 +195,148 @@ class MicroAdjustController(
         _state.update { it.copy(isScanning = false) }
     }
 
-    fun selectAndConnect(device: ScannedAxsDevice) {
+    fun selectDeviceForPairing(device: ScannedAxsDevice) {
         stopScan()
         scope.launch {
             deviceStore.saveSelectedDevice(device.address, device.name, device.serial)
-            connectAndRead()
-        }
-    }
-
-    fun connectAndRead() {
-        scope.launch {
-            opMutex.withLock {
-                connectAndReadLocked()
+            val immediateSaved = SavedDerailleur(
+                address = device.address,
+                name = device.name,
+                serial = device.serial,
+                modelName = null,
+                firmware = null,
+                deviceKeyHex = null,
+                cachedMicroAdjust = null,
+            )
+            _state.update {
+                it.copy(
+                    savedDevice = immediateSaved,
+                    statusMessage = "Selected ${device.name} — ready to pair",
+                )
             }
         }
     }
 
-    private suspend fun connectAndReadLocked(): Boolean {
-        val saved = _state.value.savedDevice
+    fun selectAndConnect(device: ScannedAxsDevice) {
+        selectDeviceForPairing(device)
+    }
+
+    /**
+     * Refreshes live trim immediately: if already connected and bonded, performs a fast
+     * single read of `d905000b` (~80ms) and ensures auto-refresh notifications are active;
+     * otherwise reconnects cleanly and reads a fresh snapshot.
+     */
+    fun refreshNow(showRideAlert: Boolean = false) {
+        scope.launch {
+            opMutex.withLock {
+                val saved = _state.value.savedDevice
+                val key = saved?.deviceKeyBytes
+                if (saved != null && key != null && bleClient.linkState.value == BleLinkState.READY) {
+                    _state.update { it.copy(isBusy = true, statusMessage = "Refreshing…") }
+                    val status = bleClient.readLiveDrivetrainStatus(key)
+                    if (status?.trimRear != null) {
+                        val trim = MicroAdjustState(
+                            min = 1,
+                            current = status.trimRear,
+                            max = cachedMaxTrim ?: _state.value.microAdjust?.max ?: 29,
+                        )
+                        deviceStore.saveMicroAdjust(trim)
+                        _state.update {
+                            it.copy(
+                                isBusy = false,
+                                microAdjust = trim,
+                                rearGearFromBle = status.gearRear ?: it.rearGearFromBle,
+                                statusMessage = "Live • ${trim.current}/${trim.max}",
+                            )
+                        }
+                        if (liveNotifyJob?.isActive != true) {
+                            startLiveStateListenerLocked(key)
+                        }
+                        scheduleIdleDisconnect()
+                        if (showRideAlert) {
+                            notifyRide("${trim.current} / ${trim.max} (${trim.offsetLabel})", isError = false)
+                        }
+                        return@withLock
+                    }
+                    // Fall through to full reconnect if the fast read failed (stale connection)
+                }
+
+                val ok = connectAndReadLocked()
+                if (showRideAlert) {
+                    val trim = _state.value.microAdjust
+                    if (ok && trim != null) {
+                        notifyRide("${trim.current} / ${trim.max} (${trim.offsetLabel})", isError = false)
+                    } else {
+                        notifyRide("Wake bike & retry", isError = true)
+                    }
+                }
+            }
+        }
+    }
+
+    fun connectAndRead() {
+        refreshNow(showRideAlert = false)
+    }
+
+    private suspend fun startLiveStateListenerLocked(deviceKey: ByteArray) {
+        liveNotifyJob?.cancel()
+        liveNotifyJob = null
+        val channel = bleClient.enableLiveStateNotifications()
+        if (channel == null) {
+            _state.update { it.copy(isAutoRefreshing = false) }
+            return
+        }
+        _state.update { it.copy(isAutoRefreshing = true) }
+        liveNotifyJob = scope.launch {
+            try {
+                for (firstPayload in channel) {
+                    // Coalesce rapid multi-click shifter bursts into one crisp read
+                    delay(120L)
+                    var latestPayload = firstPayload
+                    while (true) {
+                        val next = channel.tryReceive().getOrNull() ?: break
+                        latestPayload = next
+                    }
+
+                    // Try decoding inline if RD sent a full encrypted frame; otherwise re-read d905000b
+                    val status = if (latestPayload.size >= 33) {
+                        runCatching {
+                            ProtobufCodec.decodeDrivetrainStatus(SramBond.decryptFrame(deviceKey, latestPayload))
+                        }.getOrNull()
+                    } else {
+                        null
+                    } ?: bleClient.readLiveDrivetrainStatus(deviceKey)
+
+                    if (status != null) {
+                        val newTrim = status.trimRear?.let { currentTrim ->
+                            MicroAdjustState(
+                                min = 1,
+                                current = currentTrim,
+                                max = cachedMaxTrim ?: _state.value.microAdjust?.max ?: 29,
+                            )
+                        }
+                        if (newTrim != null) {
+                            deviceStore.saveMicroAdjust(newTrim)
+                        }
+                        Timber.i("Live notify update: gear=G${status.gearRear} trim=${newTrim?.current}/${newTrim?.max}")
+                        _state.update { cur ->
+                            cur.copy(
+                                microAdjust = newTrim ?: cur.microAdjust,
+                                rearGearFromBle = status.gearRear ?: cur.rearGearFromBle,
+                                statusMessage = newTrim?.let { "Live • ${it.current}/${it.max}" } ?: cur.statusMessage,
+                            )
+                        }
+                        scheduleIdleDisconnect()
+                    }
+                }
+            } finally {
+                _state.update { it.copy(isAutoRefreshing = false) }
+            }
+        }
+    }
+
+    private suspend fun connectAndReadLocked(overrideDevice: SavedDerailleur? = null): Boolean {
+        val saved = overrideDevice ?: _state.value.savedDevice
         if (saved == null) {
             _state.update { it.copy(statusMessage = "No derailleur selected — scan first") }
             return false
@@ -214,21 +347,25 @@ class MicroAdjustController(
         }
 
         requestBluetoothIfNeeded()
+        if (!bleClient.isBluetoothEnabled()) {
+            // Give Karoo OS a moment after RequestBluetooth to bring up the adapter
+            delay(500L)
+        }
         _state.update { it.copy(isBusy = true, statusMessage = "Connecting to ${saved.name}…") }
 
-        val ok = try {
+        val result = try {
             bleClient.connect(saved.address)
         } catch (e: Exception) {
             Timber.w(e, "BLE connect failed")
-            _state.update { it.copy(isBusy = false, statusMessage = "Connect failed: ${e.message}") }
+            _state.update { it.copy(isBusy = false, statusMessage = "Connect error: ${e.message}") }
             return false
         }
 
-        if (!ok) {
+        if (!result.success) {
             _state.update {
                 it.copy(
                     isBusy = false,
-                    statusMessage = "Could not connect — wake derailleur (move bike / shift)",
+                    statusMessage = "Connect failed: ${result.detail}",
                 )
             }
             return false
@@ -240,12 +377,14 @@ class MicroAdjustController(
             modelName = snapshot.modelName,
             firmware = snapshot.firmware?.versionText,
         )
-        snapshot.microAdjust?.let { deviceStore.saveMicroAdjust(it) }
+        snapshot.microAdjust?.let {
+            cachedMaxTrim = it.max
+            deviceStore.saveMicroAdjust(it)
+        }
 
         val summary = buildString {
             append("Connected")
             snapshot.microAdjust?.let { append(" • Trim ${it.current}/${it.max}") }
-            snapshot.batteryPercent?.let { append(" • $it%") }
         }
         _state.update {
             it.copy(
@@ -256,6 +395,7 @@ class MicroAdjustController(
                 statusMessage = summary,
             )
         }
+        saved.deviceKeyBytes?.let { startLiveStateListenerLocked(it) }
         scheduleIdleDisconnect()
         return true
     }
@@ -300,18 +440,37 @@ class MicroAdjustController(
     /**
      * Runs offline SRAMBond v1 pairing (`d905ee52`). User must first hold the derailleur's
      * physical AXS button until its LED blinks.
+     *
+     * Connects cleanly WITHOUT running `readSnapshot()` first (some AXS derailleurs do not
+     * answer `d905000a` while in pairing mode, which would leave Android's BluetoothGatt busy).
      */
     fun runOfflineBond() {
         scope.launch {
             opMutex.withLock {
-                val ready = if (bleClient.linkState.value == BleLinkState.READY) {
-                    true
-                } else {
-                    connectAndReadLocked()
+                val saved = _state.value.savedDevice
+                if (saved == null) {
+                    _state.update { it.copy(statusMessage = "No derailleur selected — scan first") }
+                    return@withLock
                 }
-                if (!ready) return@withLock
+                requestBluetoothIfNeeded()
+                _state.update { it.copy(isBusy = true, statusMessage = "Connecting for SRAMBond…") }
 
-                _state.update { it.copy(isBusy = true, statusMessage = "Starting SRAMBond v1 handshake…") }
+                // Always start from a fresh GATT handle so no prior stalled read can block writes
+                bleClient.disconnect()
+                delay(250L)
+
+                val conn = try {
+                    bleClient.connect(saved.address)
+                } catch (e: Exception) {
+                    _state.update { it.copy(isBusy = false, statusMessage = "Bond connect error: ${e.message}") }
+                    return@withLock
+                }
+                if (!conn.success) {
+                    _state.update { it.copy(isBusy = false, statusMessage = "Bond connect failed: ${conn.detail}") }
+                    return@withLock
+                }
+
+                _state.update { it.copy(statusMessage = "Starting SRAMBond v1 handshake…") }
                 try {
                     val key = bleClient.performCreateBond(
                         onStep = { step ->
@@ -319,17 +478,28 @@ class MicroAdjustController(
                         },
                     )
                     deviceStore.saveDeviceKey(key)
-                    // Immediately verify by reading encrypted d905000b
+                    // Give the derailleur a moment to leave pairing mode, then read snapshot + encrypted d905000b
+                    delay(400L)
                     val snapshot = bleClient.readSnapshot(key)
-                    snapshot.microAdjust?.let { deviceStore.saveMicroAdjust(it) }
+                    deviceStore.updateIdentity(
+                        serial = snapshot.serial,
+                        modelName = snapshot.modelName,
+                        firmware = snapshot.firmware?.versionText,
+                    )
+                    snapshot.microAdjust?.let {
+                        cachedMaxTrim = it.max
+                        deviceStore.saveMicroAdjust(it)
+                    }
                     _state.update {
                         it.copy(
                             isBusy = false,
                             microAdjust = snapshot.microAdjust ?: it.microAdjust,
+                            batteryPercent = snapshot.batteryPercent ?: it.batteryPercent,
                             rearGearFromBle = snapshot.drivetrainStatus?.gearRear,
-                            statusMessage = "Bonded! Live gear=${snapshot.drivetrainStatus?.gearRear ?: "?"}",
+                            statusMessage = snapshot.microAdjust?.let { t -> "Paired • Trim ${t.current}/${t.max}" } ?: "Paired!",
                         )
                     }
+                    startLiveStateListenerLocked(key)
                     scheduleIdleDisconnect()
                 } catch (e: Exception) {
                     Timber.w(e, "SRAMBond failed")
@@ -361,19 +531,20 @@ class MicroAdjustController(
                     return@withLock
                 }
 
-                // Always read current position fresh before computing target
-                val current = bleClient.readMicroAdjust() ?: _state.value.microAdjust
+                val deviceKey = _state.value.savedDevice?.deviceKeyBytes
+                // Always read current position fresh from encrypted d905000b before computing target
+                val current = bleClient.readMicroAdjust(deviceKey) ?: _state.value.microAdjust
                 if (current != null) {
                     deviceStore.saveMicroAdjust(current)
                     _state.update { it.copy(microAdjust = current) }
                 }
 
-                if (!_state.value.writeEnabled) {
+                if (deviceKey == null) {
                     val posText = current?.let { "${it.current} / ${it.max}" } ?: "--"
-                    val msg = "Phase 1 Probe: Trim $posText (writes locked until GATT probe verified)"
+                    val msg = "Pair (SRAMBond) first to adjust (Trim $posText)"
                     _state.update { it.copy(statusMessage = msg) }
-                    notifyRide(detail = "Trim $posText (probe mode)", isError = false)
-                    playBeep(direction = direction)
+                    notifyRide(detail = "Pair SRAMBond first", isError = true)
+                    playBeep(isError = true)
                     scheduleIdleDisconnect()
                     return@withLock
                 }
@@ -397,7 +568,34 @@ class MicroAdjustController(
                     return@withLock
                 }
 
-                // Phase 2 verified write hook will execute here and read back d905000a to confirm.
+                _state.update {
+                    it.copy(
+                        isBusy = true,
+                        statusMessage = "Adjusting ${current.current} → $target…",
+                    )
+                }
+                val writeResult = bleClient.writeMicroAdjust(deviceKey, target)
+                writeResult.confirmedState?.let { confirmed ->
+                    deviceStore.saveMicroAdjust(confirmed)
+                }
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        microAdjust = writeResult.confirmedState ?: it.microAdjust,
+                        statusMessage = writeResult.detail,
+                    )
+                }
+                if (writeResult.success) {
+                    val after = writeResult.confirmedState
+                    notifyRide(
+                        detail = "${current.current} → ${after?.current ?: target} / ${current.max}",
+                        isError = false,
+                    )
+                    playBeep(direction = direction)
+                } else {
+                    notifyRide(detail = writeResult.detail, isError = true)
+                    playBeep(isError = true)
+                }
                 scheduleIdleDisconnect()
             }
         }
@@ -406,14 +604,19 @@ class MicroAdjustController(
     fun disconnectNow() {
         idleDisconnectJob?.cancel()
         idleDisconnectJob = null
+        liveNotifyJob?.cancel()
+        liveNotifyJob = null
         scope.launch {
             bleClient.disconnect()
             releaseBluetoothIfHeld()
-            _state.update { it.copy(statusMessage = "Disconnected (battery save)") }
+            _state.update { it.copy(isAutoRefreshing = false, statusMessage = "Sleeping — tap Refresh") }
         }
     }
 
     fun forgetDevice() {
+        liveNotifyJob?.cancel()
+        liveNotifyJob = null
+        cachedMaxTrim = null
         scope.launch {
             bleClient.disconnect()
             releaseBluetoothIfHeld()
@@ -425,7 +628,8 @@ class MicroAdjustController(
                     rearGearFromBle = null,
                     gattProbeReport = null,
                     gattProbeFilePath = null,
-                    statusMessage = "Device forgotten — scan to select a derailleur",
+                    isAutoRefreshing = false,
+                    statusMessage = "Ready to scan",
                 )
             }
         }
@@ -470,6 +674,6 @@ class MicroAdjustController(
 
     companion object {
         const val BT_RESOURCE_ID = "karoo-adjust-ble"
-        private const val IDLE_DISCONNECT_MS = 60_000L
+        private const val IDLE_DISCONNECT_MS = 90_000L
     }
 }

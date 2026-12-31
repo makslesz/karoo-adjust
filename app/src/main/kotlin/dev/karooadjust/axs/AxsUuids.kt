@@ -141,6 +141,10 @@ object AxsUuids {
         1044 to "AXS Controller (L)",
         1052 to "Quarq DUB Power Meter",
         1075 to "GX Eagle Transmission RD (RD-GX-E-B1)",
+        1096 to "Force AXS Controller (L)",
+        1097 to "Force AXS Controller (R)",
+        1103 to "Force AXS RD Max 36T",
+        1105 to "Force AXS Front Derailleur",
         1119 to "TyreWiz 2",
     )
 }

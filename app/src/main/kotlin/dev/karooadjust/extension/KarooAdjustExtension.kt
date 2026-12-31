@@ -4,7 +4,6 @@ import android.content.Intent
 import dev.karooadjust.BuildConfig
 import dev.karooadjust.KarooAdjustApplication
 import dev.karooadjust.axs.BleLinkState
-import dev.karooadjust.axs.MicroAdjustDirection
 import dev.karooadjust.ui.InRideAdjustActivity
 import io.hammerhead.karooext.KarooSystemService
 import io.hammerhead.karooext.extension.KarooExtension
@@ -19,8 +18,8 @@ import timber.log.Timber
  * Main Hammerhead Karoo Extension service.
  *
  * Bridges Karoo OS (Bluetooth radio arbitration, SavedDevices serial matching,
- * live rear-gear telemetry, ActiveRidePage visibility, tappable ride data field,
- * and SRAM AXS Bonus Actions) with [dev.karooadjust.axs.MicroAdjustController].
+ * ActiveRidePage visibility auto-connect, adaptive ride data field, and AXS Bonus Actions)
+ * with [dev.karooadjust.axs.MicroAdjustController].
  */
 class KarooAdjustExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NAME) {
 
@@ -69,7 +68,7 @@ class KarooAdjustExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NA
             controller.updateKarooPairedSerials(serials)
         }
 
-        // Stream native rear gear from Karoo's ANT+ AXS integration for display in the adjuster UI
+        // Stream native rear gear from Karoo's ANT+ AXS integration
         consumerIds += karooSystem.addConsumer(
             OnStreamState.StartStreaming(DataType.Type.SHIFTING_REAR_GEAR),
         ) { event: OnStreamState ->
@@ -82,16 +81,16 @@ class KarooAdjustExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NA
             }
         }
 
-        // Battery-friendly on-demand connect: only wake BLE when the rider flips to a page
-        // containing our MicroAdjust data field (and disconnect cleanly after idle timeout).
+        // Battery-friendly on-demand connect: wake BLE and start live d905000b notifications
+        // whenever the rider flips to a ride page containing our MicroAdjust data field.
         consumerIds += karooSystem.addConsumer { activePage: ActiveRidePage ->
             val visible = activePage.page.elements.any { it.dataTypeId == microAdjustDataType.dataTypeId }
             if (visible &&
-                controller.state.value.savedDevice != null &&
+                controller.state.value.savedDevice?.isBonded == true &&
                 controller.state.value.linkState == BleLinkState.DISCONNECTED
             ) {
-                Timber.d("MicroAdjust data field became visible — connecting on demand")
-                controller.connectAndRead()
+                Timber.d("MicroAdjust data field became visible — connecting for live trim")
+                controller.refreshNow(showRideAlert = false)
             }
         }
     }
@@ -99,8 +98,7 @@ class KarooAdjustExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NA
     override fun onBonusAction(actionId: String) {
         Timber.i("onBonusAction: $actionId")
         when (actionId) {
-            ACTION_OUTBOARD -> controller.stepMicroAdjust(MicroAdjustDirection.OUTBOARD)
-            ACTION_INBOARD -> controller.stepMicroAdjust(MicroAdjustDirection.INBOARD)
+            ACTION_REFRESH_TRIM -> controller.refreshNow(showRideAlert = true)
             ACTION_OPEN_UI -> {
                 val intent = Intent(this, InRideAdjustActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -123,8 +121,7 @@ class KarooAdjustExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NA
 
     companion object {
         const val EXTENSION_ID = "karoo-adjust"
-        const val ACTION_OUTBOARD = "microadjust-outboard"
-        const val ACTION_INBOARD = "microadjust-inboard"
+        const val ACTION_REFRESH_TRIM = "refresh-trim"
         const val ACTION_OPEN_UI = "open-adjust-ui"
     }
 }

@@ -13,15 +13,11 @@
         typeId="micro-adjust" />
 
     <BonusAction
-        actionId="microadjust-outboard"
-        displayName="@string/action_outboard" />
-
-    <BonusAction
-        actionId="microadjust-inboard"
-        displayName="@string/action_inboard" />
-
-    <BonusAction
         actionId="open-adjust-ui"
         displayName="@string/action_open_ui" />
+
+    <BonusAction
+        actionId="refresh-trim"
+        displayName="@string/action_refresh" />
 
 </ExtensionInfo>

@@ -3,13 +3,14 @@ package dev.karooadjust.extension
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.util.TypedValue
 import android.widget.RemoteViews
 import dev.karooadjust.R
 import dev.karooadjust.axs.AdjustUiState
 import dev.karooadjust.axs.BleLinkState
 import dev.karooadjust.axs.MicroAdjustController
-import dev.karooadjust.ui.InRideAdjustActivity
+import dev.karooadjust.axs.MicroAdjustState
 import io.hammerhead.karooext.extension.DataTypeImpl
 import io.hammerhead.karooext.internal.ViewEmitter
 import io.hammerhead.karooext.models.ShowCustomStreamState
@@ -19,22 +20,23 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import timber.log.Timber
 
 /**
- * Interactive Karoo ride data field for SRAM AXS MicroAdjust.
+ * Glanceable Karoo ride data field for SRAM AXS MicroAdjust.
  *
- * Adapts to the tile size configured in the Karoo ride profile (`config.gridSize`):
- *  - Wide / full-width tile (`gridSize.first >= 40`): `[ - ]  15/29  [ + ]`
- *    with tappable outboard/inboard buttons and a center tap to open the full-screen adjuster.
- *  - Compact half-width tile: shows `15/29` (or `--`); tapping anywhere opens the full-screen adjuster.
+ * Adapts automatically to ANY Karoo ride-page layout (`config.gridSize`):
+ *  - **Full-page / half-page** (`gridSize.second >= 25`, e.g. a dedicated 1-field ride page):
+ *    giant trim counter, directional offset badge, crisp 29-point dotted scale, and tap-to-refresh.
+ *  - **Wide strip** (`gridSize.first >= 40`): bold `12/29` + offset + full-width dotted scale.
+ *  - **Compact tile** (`gridSize.first < 40`): bold `12/29` + compact dotted scale.
  *
- * Deliberately does NOT emit [io.hammerhead.karooext.models.DataType.Field.SINGLE] in `startStream`,
- * so Karoo OS does not overlay a duplicate large number on top of our buttons.
- * Also paces view updates to ~1s so Karoo's ~900ms `ViewEmitter` throttle never drops renders.
+ * Tapping anywhere on the field triggers an immediate BLE refresh/reconnect without leaving
+ * the ride screen. Deliberately omits `DataType.Field.SINGLE` so Karoo never overlaps a
+ * duplicate numeric text on top of our layout, and paces renders to ~1s to match Karoo's throttle.
  */
 class MicroAdjustDataType(
     private val appContext: Context,
@@ -43,18 +45,25 @@ class MicroAdjustDataType(
 ) : DataTypeImpl(extension, TYPE_ID) {
 
     private data class RenderModel(
-        val valueText: String,
-        val subText: String,
+        val trim: MicroAdjustState?,
+        val statusLabel: String,
+        val hintLabel: String,
     )
 
     override fun startView(context: Context, config: ViewConfig, emitter: ViewEmitter) {
-        Timber.d("MicroAdjustDataType startView: grid=${config.gridSize} preview=${config.preview}")
+        val isFullPage = config.gridSize.second >= 40
+        Timber.d("MicroAdjustDataType startView: grid=${config.gridSize} view=${config.viewSize} preview=${config.preview}")
 
-        emitter.onNext(UpdateGraphicConfig(showHeader = config.gridSize.second > 20))
+        emitter.onNext(UpdateGraphicConfig(showHeader = !isFullPage && config.gridSize.second > 12))
         emitter.onNext(ShowCustomStreamState("", null))
 
         if (config.preview) {
-            emitter.updateView(render(RenderModel("15/29", "PREVIEW"), config))
+            val sample = RenderModel(
+                trim = MicroAdjustState(min = 1, current = 12, max = 29),
+                statusLabel = "LIVE",
+                hintLabel = "AUTO-UPDATES ON TRIM",
+            )
+            emitter.updateView(render(context, sample, config))
             return
         }
 
@@ -64,7 +73,7 @@ class MicroAdjustDataType(
                 .distinctUntilChanged()
                 .conflate()
                 .collect { model ->
-                    emitter.updateView(render(model, config))
+                    emitter.updateView(render(context, model, config))
                     // Karoo drops RemoteViews updates arriving < ~900ms apart
                     delay(VIEW_PACE_MS)
                 }
@@ -73,68 +82,111 @@ class MicroAdjustDataType(
     }
 
     private fun toRenderModel(state: AdjustUiState): RenderModel {
-        val trim = state.microAdjust
-        val value = when {
-            trim != null -> "${trim.current}/${trim.max}"
-            state.linkState == BleLinkState.CONNECTING || state.linkState == BleLinkState.DISCOVERING -> "…"
-            else -> "--"
-        }
-        val sub = when {
-            state.savedDevice == null -> "SETUP"
-            state.linkState == BleLinkState.CONNECTING || state.linkState == BleLinkState.DISCOVERING -> "LINKING"
-            state.linkState == BleLinkState.READY && !state.writeEnabled -> "PROBE"
-            state.linkState == BleLinkState.READY -> "LIVE"
+        val isConnecting = state.linkState == BleLinkState.CONNECTING ||
+            state.linkState == BleLinkState.DISCOVERING ||
+            state.isBusy
+        val isLive = state.linkState == BleLinkState.READY
+
+        val status = when {
+            state.savedDevice == null || !state.savedDevice.isBonded -> "SETUP"
+            isLive && state.isAutoRefreshing -> "LIVE"
+            isLive -> "LINKED"
+            isConnecting -> "LINKING…"
             else -> "TAP"
         }
-        return RenderModel(value, sub)
+        val hint = when {
+            state.savedDevice == null || !state.savedDevice.isBonded -> "OPEN AXS ADJUST TO PAIR"
+            isLive && state.isAutoRefreshing -> "AUTO-UPDATES • TAP TO REFRESH"
+            isConnecting -> "CONNECTING TO DERAILLEUR…"
+            else -> "TAP TO REFRESH"
+        }
+        return RenderModel(
+            trim = state.microAdjust,
+            statusLabel = status,
+            hintLabel = hint,
+        )
     }
 
-    private fun render(model: RenderModel, config: ViewConfig): RemoteViews {
+    private fun render(viewContext: Context, model: RenderModel, config: ViewConfig): RemoteViews {
+        val isFullPage = config.gridSize.second >= 40
         val isWide = config.gridSize.first >= 40
-        val layoutRes = if (isWide) R.layout.widget_microadjust else R.layout.widget_microadjust_compact
-        val valueScale = if (isWide) 0.58f else 0.72f
-        val valueSp = (config.textSize * valueScale).coerceIn(18f, 44f)
+        val isDark = (viewContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val trim = model.trim
 
-        return RemoteViews(appContext.packageName, layoutRes).apply {
-            setTextViewText(R.id.txt_trim_value, model.valueText)
-            setTextViewTextSize(R.id.txt_trim_value, TypedValue.COMPLEX_UNIT_SP, valueSp)
-            setTextViewText(R.id.txt_trim_sub, model.subText)
+        val fieldWidthPx = config.viewSize.first.takeIf { it > 0 } ?: if (isWide) 440 else 220
 
-            setOnClickPendingIntent(R.id.btn_center, openAdjusterPendingIntent())
-
-            if (isWide) {
-                setOnClickPendingIntent(
-                    R.id.btn_outboard,
-                    broadcastPendingIntent(MicroAdjustActionReceiver.ACTION_OUTBOARD, REQ_OUTBOARD),
+        return when {
+            isFullPage -> {
+                val dotBmp = TrimDotBitmapRenderer.renderDotBar(
+                    trim = trim,
+                    widthPx = (fieldWidthPx - 36).coerceIn(220, 440),
+                    heightPx = 56,
+                    isDarkTheme = isDark,
+                    compact = false,
                 )
-                setOnClickPendingIntent(
-                    R.id.btn_inboard,
-                    broadcastPendingIntent(MicroAdjustActionReceiver.ACTION_INBOARD, REQ_INBOARD),
+                val valueSp = if (config.gridSize.second >= 50) 72f else 56f
+                RemoteViews(appContext.packageName, R.layout.widget_microadjust_full).apply {
+                    setTextViewText(R.id.txt_trim_status, "AXS MICROADJUST • ${model.statusLabel}")
+                    setTextViewText(R.id.txt_trim_value, trim?.current?.toString() ?: "--")
+                    setTextViewTextSize(R.id.txt_trim_value, TypedValue.COMPLEX_UNIT_SP, valueSp)
+                    setTextViewText(R.id.txt_trim_max, trim?.let { "/${it.max}" } ?: "")
+                    setTextViewText(R.id.txt_trim_offset, trim?.offsetLabel ?: "")
+                    setTextViewText(R.id.txt_trim_center, (trim?.center ?: 15).toString())
+                    setTextViewText(R.id.txt_trim_hint, model.hintLabel)
+                    setImageViewBitmap(R.id.img_trim_dots, dotBmp)
+                    setOnClickPendingIntent(R.id.widget_root, refreshPendingIntent())
+                }
+            }
+
+            isWide -> {
+                val isTallStrip = config.gridSize.second >= 24
+                val dotBmp = TrimDotBitmapRenderer.renderDotBar(
+                    trim = trim,
+                    widthPx = (fieldWidthPx - 24).coerceIn(220, 440),
+                    heightPx = if (isTallStrip) 50 else 36,
+                    isDarkTheme = isDark,
+                    compact = false,
                 )
+                val valueSp = if (isTallStrip) 38f else (config.textSize * 0.56f).coerceIn(20f, 30f)
+                RemoteViews(appContext.packageName, R.layout.widget_microadjust).apply {
+                    setTextViewText(R.id.txt_trim_value, trim?.let { "${it.current}/${it.max}" } ?: "--")
+                    setTextViewTextSize(R.id.txt_trim_value, TypedValue.COMPLEX_UNIT_SP, valueSp)
+                    setTextViewText(R.id.txt_trim_offset, trim?.offsetLabel ?: "")
+                    setTextViewText(R.id.txt_trim_status, model.statusLabel)
+                    setImageViewBitmap(R.id.img_trim_dots, dotBmp)
+                    setOnClickPendingIntent(R.id.widget_root, refreshPendingIntent())
+                }
+            }
+
+            else -> {
+                val dotBmp = TrimDotBitmapRenderer.renderDotBar(
+                    trim = trim,
+                    widthPx = (fieldWidthPx - 16).coerceIn(130, 240),
+                    heightPx = 28,
+                    isDarkTheme = isDark,
+                    compact = true,
+                )
+                val valueSp = (config.textSize * 0.58f).coerceIn(18f, 26f)
+                RemoteViews(appContext.packageName, R.layout.widget_microadjust_compact).apply {
+                    setTextViewText(R.id.txt_trim_value, trim?.let { "${it.current}/${it.max}" } ?: "--")
+                    setTextViewTextSize(R.id.txt_trim_value, TypedValue.COMPLEX_UNIT_SP, valueSp)
+                    setTextViewText(R.id.txt_trim_status, model.statusLabel)
+                    setImageViewBitmap(R.id.img_trim_dots, dotBmp)
+                    setOnClickPendingIntent(R.id.widget_root, refreshPendingIntent())
+                }
             }
         }
     }
 
-    private fun broadcastPendingIntent(action: String, requestCode: Int): PendingIntent {
+    private fun refreshPendingIntent(): PendingIntent {
         val intent = Intent(appContext, MicroAdjustActionReceiver::class.java).apply {
-            this.action = MicroAdjustActionReceiver.INTENT_ACTION
-            putExtra(MicroAdjustActionReceiver.EXTRA_ACTION, action)
+            action = MicroAdjustActionReceiver.INTENT_ACTION
+            putExtra(MicroAdjustActionReceiver.EXTRA_ACTION, MicroAdjustActionReceiver.ACTION_REFRESH)
         }
         return PendingIntent.getBroadcast(
             appContext,
-            requestCode,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-    }
-
-    private fun openAdjusterPendingIntent(): PendingIntent {
-        val intent = Intent(appContext, InRideAdjustActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
-        return PendingIntent.getActivity(
-            appContext,
-            REQ_OPEN_UI,
+            REQ_REFRESH,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -143,9 +195,6 @@ class MicroAdjustDataType(
     companion object {
         const val TYPE_ID = "micro-adjust"
         private const val VIEW_PACE_MS = 1_000L
-
-        private const val REQ_OUTBOARD = 101
-        private const val REQ_INBOARD = 102
-        private const val REQ_OPEN_UI = 103
+        private const val REQ_REFRESH = 104
     }
 }

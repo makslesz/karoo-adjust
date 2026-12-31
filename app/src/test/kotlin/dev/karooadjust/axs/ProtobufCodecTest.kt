@@ -48,4 +48,32 @@ class ProtobufCodecTest {
         AxsUuids.assertSafeToWrite(AxsUuids.SRAMBOND_V1_BOND_CHAR)
         AxsUuids.assertSafeToWrite(AxsUuids.MICRO_ADJUST_CHAR)
     }
+
+    @Test
+    fun `encodes drivetrain_status trim-only and full messages`() {
+        assertEquals("b0010d", ByteUtils.bytesToHex(ProtobufCodec.encodeDrivetrainTrimOnly(13)))
+        val full = ProtobufCodec.encodeDrivetrainStatus(
+            DrivetrainStatus(gearFront = 1, gearRear = 4, trimRear = 13),
+        )
+        assertEquals("a00101a80104b0010d", ByteUtils.bytesToHex(full))
+        assertEquals(
+            DrivetrainStatus(gearFront = 1, gearRear = 4, trimRear = 13),
+            ProtobufCodec.decodeDrivetrainStatus(full),
+        )
+    }
+
+    @Test
+    fun `computes center and directional offset labels for 29-step and 23-step drivetrains`() {
+        val forceCfg = ProtobufCodec.decodeDrivetrainConfigPlaintext(ByteUtils.hexToBytes("b80102c0010cc8011d"))
+        val status = DrivetrainStatus(gearFront = 1, gearRear = 4, trimRear = 12)
+        val combined = ProtobufCodec.combineMicroAdjust(forceCfg, status)!!
+        assertEquals(MicroAdjustState(min = 1, current = 12, max = 29), combined)
+        assertEquals(15, combined.center)
+        assertEquals("-3 OUT", combined.offsetLabel)
+
+        assertEquals("CENTER", MicroAdjustState(1, 15, 29).offsetLabel)
+        assertEquals("+4 IN", MicroAdjustState(1, 19, 29).offsetLabel)
+        assertEquals(12, MicroAdjustState(1, 12, 23).center)
+        assertEquals("CENTER", MicroAdjustState(1, 12, 23).offsetLabel)
+    }
 }

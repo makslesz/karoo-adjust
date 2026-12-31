@@ -1,0 +1,14 @@
+{
+  "label": "AXS Adjust",
+  "packageName": "dev.karooadjust",
+  "latestApkUrl": "https://github.com/makslesz/karoo-adjust/releases/latest/download/app-release.apk",
+  "latestVersion": "0.2.0",
+  "latestVersionCode": 2,
+  "developer": "github.com/makslesz",
+  "description": "Live SRAM AXS rear derailleur MicroAdjust monitor and dotted ride-screen scale for Hammerhead Karoo.",
+  "releaseNotes": "* Guided 3-step first-launch setup (Permissions -> Scan -> Pair once)\n* Clean live MicroAdjust screen with discrete dotted trim scale and auto-refresh via BLE notifications\n* Full-page, wide-strip, and compact Karoo ride data fields with Canvas dot scale and tap-to-refresh\n* Hidden Settings & Diagnostics drawer (device metadata, re-pair, GATT probe, BLE log)\n* Fixed 64-byte coalesced SRAMBond v1 stream handling and live d905000b rd_trim decoding",
+  "tags": [
+    "drivetrain",
+    "data-fields"
+  ]
+}

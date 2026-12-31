@@ -1,19 +1,19 @@
 package dev.karooadjust.ui
 
 import android.Manifest
-import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,10 +25,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -36,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +55,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.karooadjust.KarooAdjustApplication
@@ -56,16 +66,14 @@ import dev.karooadjust.axs.MicroAdjustController
 import dev.karooadjust.axs.ScannedAxsDevice
 import io.hammerhead.karooext.KarooSystemService
 
-private val KarooDarkColors = darkColorScheme(
-    primary = Color(0xFFF04438),
-    onPrimary = Color.White,
-    secondary = Color(0xFF38BDF8),
-    background = Color(0xFF0F141A),
-    surface = Color(0xFF1A222C),
-    onBackground = Color.White,
-    onSurface = Color.White,
-)
-
+/**
+ * Main launcher UI sized for Hammerhead Karoo 3 (480x800 px @ 300dpi -> 256x426 dp).
+ *
+ * - First launch (unpaired): guides the rider cleanly through Bluetooth permission -> Scan -> Pair once.
+ * - Normal launch (paired): jumps straight to a clean, high-contrast live MicroAdjust screen with
+ *   automatic BLE refresh + a one-tap Refresh button. All device metadata & diagnostics are tucked
+ *   behind the Settings icon in the top-right corner.
+ */
 class MainActivity : ComponentActivity() {
 
     private val controller: MicroAdjustController
@@ -78,9 +86,14 @@ class MainActivity : ComponentActivity() {
         karooSystem.connect { connected ->
             if (connected) controller.attachKarooSystem(karooSystem)
         }
+        val state = controller.state.value
+        if (state.savedDevice?.isBonded == true && state.linkState == BleLinkState.DISCONNECTED) {
+            controller.refreshNow()
+        }
     }
 
     override fun onStop() {
+        controller.stopScan()
         karooSystem.disconnect()
         super.onStop()
     }
@@ -88,26 +101,32 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(colorScheme = KarooDarkColors) {
-                SetupAndProbeScreen(
-                    controller = controller,
-                    onOpenAdjuster = {
-                        startActivity(Intent(this, InRideAdjustActivity::class.java))
-                    },
-                )
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Color(0xFFF04438),
+                    secondary = Color(0xFF38BDF8),
+                    background = Color(0xFF0A0E14),
+                    surface = Color(0xFF151C25),
+                    onPrimary = Color.White,
+                    onBackground = Color.White,
+                    onSurface = Color.White,
+                ),
+            ) {
+                KarooAdjustRoot(controller = controller)
             }
         }
     }
 }
 
+private val CompactPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+
 @Composable
-private fun SetupAndProbeScreen(
-    controller: MicroAdjustController,
-    onOpenAdjuster: () -> Unit,
-) {
+private fun KarooAdjustRoot(controller: MicroAdjustController) {
     val state by controller.state.collectAsState()
+    val debugLogs by controller.bleClient.debugLogs.collectAsState()
+
     var hasPerms by remember { mutableStateOf(controller.bleClient.hasBlePermissions()) }
-    var showBondDialogHint by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
 
     val requiredPermissions = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -126,429 +145,661 @@ private fun SetupAndProbeScreen(
         hasPerms = controller.bleClient.hasBlePermissions()
     }
 
+    // Automatically close Settings if the user forgets the derailleur
+    LaunchedEffect(state.savedDevice) {
+        if (state.savedDevice == null) {
+            showSettings = false
+        }
+    }
+
+    // System Back button inside Settings returns to the Live Trim view
+    BackHandler(enabled = showSettings) {
+        showSettings = false
+    }
+
+    val isPaired = state.savedDevice?.isBonded == true
+
+    when {
+        !hasPerms || !isPaired -> {
+            SetupWizardScreen(
+                state = state,
+                hasPerms = hasPerms,
+                onRequestPerms = { permLauncher.launch(requiredPermissions) },
+                onStartScan = { controller.startScan() },
+                onStopScan = { controller.stopScan() },
+                onSelectDevice = { controller.selectDeviceForPairing(it) },
+                onPairNow = { controller.runOfflineBond() },
+                onChangeDevice = { controller.forgetDevice() },
+            )
+        }
+        showSettings -> {
+            SettingsAndDiagnosticsScreen(
+                state = state,
+                debugLogs = debugLogs,
+                onBack = { showSettings = false },
+                onRePair = { controller.runOfflineBond() },
+                onDisconnect = { controller.disconnectNow() },
+                onForget = {
+                    showSettings = false
+                    controller.forgetDevice()
+                },
+                onRunProbe = { controller.runGattProbe() },
+                onClearLogs = { controller.bleClient.clearLogs() },
+            )
+        }
+        else -> {
+            LiveTrimScreen(
+                state = state,
+                onRefresh = { controller.refreshNow() },
+                onOpenSettings = { showSettings = true },
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiveTrimScreen(
+    state: AdjustUiState,
+    onRefresh: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val isConnecting = state.linkState == BleLinkState.CONNECTING ||
+        state.linkState == BleLinkState.DISCOVERING ||
+        state.isBusy
+    val isLive = state.linkState == BleLinkState.READY
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState())
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .background(Color(0xFF0A0E14))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Header row
+        // Minimal top status row + tucked-away Settings gear
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column {
-                Text(
-                    text = "AXS MicroAdjust",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                )
-                Text(
-                    text = if (state.writeEnabled) "Active Write Mode" else "Phase 1 • Read & GATT Probe",
-                    fontSize = 12.sp,
-                    color = Color(0xFF98A2B3),
-                )
-            }
-            OutlinedButton(
-                onClick = onOpenAdjuster,
-                modifier = Modifier.height(40.dp),
-            ) {
-                Text("Ride UI", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            }
-        }
-
-        // Status banner
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF1D2939)),
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
             Row(
-                modifier = Modifier.padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                val dotColor = when (state.linkState) {
-                    BleLinkState.READY -> Color(0xFF12B76A)
-                    BleLinkState.CONNECTING, BleLinkState.DISCOVERING -> Color(0xFFF79009)
-                    BleLinkState.DISCONNECTED -> Color(0xFF667085)
+                val dotColor = when {
+                    isLive -> Color(0xFF12B76A)
+                    isConnecting -> Color(0xFFF79009)
+                    else -> Color(0xFF667085)
                 }
                 Box(
                     modifier = Modifier
-                        .size(10.dp)
+                        .size(9.dp)
                         .clip(CircleShape)
                         .background(dotColor),
                 )
                 Text(
-                    text = state.statusMessage,
-                    fontSize = 13.sp,
-                    color = Color.White,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        // Permissions gate
-        if (!hasPerms) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF3A1A1A)),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Bluetooth Permissions Required",
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        fontSize = 15.sp,
-                    )
-                    Text(
-                        text = "Karoo Adjust connects directly to your SRAM AXS rear derailleur over BLE.",
-                        fontSize = 13.sp,
-                        color = Color(0xFFD0D5DD),
-                    )
-                    Button(
-                        onClick = { permLauncher.launch(requiredPermissions) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                    ) {
-                        Text("Grant Bluetooth Permissions", fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-
-        // Saved Derailleur & Live MicroAdjust Card
-        state.savedDevice?.let { dev ->
-            DerailleurStatusCard(
-                state = state,
-                showBondHint = showBondDialogHint,
-                onConnectToggle = {
-                    if (state.linkState == BleLinkState.READY) {
-                        controller.disconnectNow()
-                    } else {
-                        controller.connectAndRead()
-                    }
-                },
-                onRunProbe = { controller.runGattProbe() },
-                onBondClick = {
-                    if (!showBondDialogHint) {
-                        showBondDialogHint = true
-                    } else {
-                        showBondDialogHint = false
-                        controller.runOfflineBond()
-                    }
-                },
-                onForget = { controller.forgetDevice() },
-            )
-        }
-
-        // Scanner Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Discover SRAM AXS Derailleur",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                )
-                if (state.karooPairedSerials.isNotEmpty()) {
-                    Text(
-                        text = "Karoo AXS serial(s): ${state.karooPairedSerials.joinToString(", ")}",
-                        fontSize = 12.sp,
-                        color = Color(0xFF38BDF8),
-                    )
-                }
-                Button(
-                    onClick = {
-                        if (state.isScanning) controller.stopScan() else controller.startScan()
+                    text = when {
+                        isLive && state.isAutoRefreshing -> "LIVE"
+                        isLive -> "CONNECTED"
+                        isConnecting -> "CONNECTING…"
+                        else -> "SLEEPING"
                     },
-                    enabled = hasPerms && !state.isBusy,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                ) {
-                    Text(
-                        text = if (state.isScanning) "Stop Scanning" else "Scan for SRAM AXS",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                    )
-                }
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp,
+                    color = when {
+                        isLive -> Color(0xFF32D583)
+                        isConnecting -> Color(0xFFFEC84B)
+                        else -> Color(0xFF98A2B3)
+                    },
+                    maxLines = 1,
+                )
+            }
 
-                if (state.isScanning) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-
-                state.scannedDevices.forEach { scanned ->
-                    ScannedDeviceRow(
-                        device = scanned,
-                        isKarooMatched = scanned.serial != null && scanned.serial in state.karooPairedSerials,
-                        onSelect = { controller.selectAndConnect(scanned) },
-                    )
-                }
+            IconButton(
+                onClick = onOpenSettings,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Settings,
+                    contentDescription = "Settings",
+                    tint = Color(0xFF667085),
+                    modifier = Modifier.size(20.dp),
+                )
             }
         }
 
-        // GATT Probe output viewer (Phase 1 discovery)
-        state.gattProbeReport?.let { report ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF101828)),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth(),
+        // Center hero: trim counter + directional badge + 29-point dotted scale
+        TrimReadoutHero(
+            trim = state.microAdjust,
+            modifier = Modifier.padding(vertical = 8.dp),
+        )
+
+        // Bottom: crisp gloved-finger Refresh button + tiny live-status hint
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = when {
+                    isLive && state.isAutoRefreshing -> "Auto-updates when you trim"
+                    isConnecting -> "Waking derailleur…"
+                    else -> "Wake bike & tap Refresh"
+                },
+                fontSize = 11.sp,
+                color = Color(0xFF667085),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            Button(
+                onClick = onRefresh,
+                enabled = !isConnecting,
+                contentPadding = CompactPadding,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isLive) Color(0xFF1D2939) else Color(0xFFF04438),
+                    contentColor = Color.White,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
             ) {
-                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "GATT Probe Dump",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF38BDF8),
+                if (isConnecting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.2.dp,
+                        color = Color.White,
                     )
-                    state.gattProbeFilePath?.let { path ->
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
                         Text(
-                            text = "Saved: $path",
-                            fontSize = 11.sp,
-                            color = Color(0xFF98A2B3),
+                            text = "Refresh",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
                         )
                     }
-                    Text(
-                        text = report,
-                        fontSize = 11.sp,
-                        lineHeight = 14.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color(0xFFE4E7EC),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                    )
                 }
             }
         }
-
-        Spacer(modifier = Modifier.height(16.dp))
     }
 }
 
 @Composable
-private fun DerailleurStatusCard(
+private fun SetupWizardScreen(
     state: AdjustUiState,
-    showBondHint: Boolean,
-    onConnectToggle: () -> Unit,
-    onRunProbe: () -> Unit,
-    onBondClick: () -> Unit,
-    onForget: () -> Unit,
+    hasPerms: Boolean,
+    onRequestPerms: () -> Unit,
+    onStartScan: () -> Unit,
+    onStopScan: () -> Unit,
+    onSelectDevice: (ScannedAxsDevice) -> Unit,
+    onPairNow: () -> Unit,
+    onChangeDevice: () -> Unit,
 ) {
-    val dev = state.savedDevice ?: return
-    val isConnected = state.linkState == BleLinkState.READY
+    val step = when {
+        !hasPerms -> 1
+        state.savedDevice == null -> 2
+        else -> 3
+    }
 
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0A0E14))
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Step pills
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "AXS Adjust",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (i in 1..3) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = if (i == step) 18.dp else 7.dp, height = 7.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    i < step -> Color(0xFF12B76A)
+                                    i == step -> Color(0xFFF04438)
+                                    else -> Color(0xFF344054)
+                                },
+                            ),
+                    )
+                }
+            }
+        }
+
+        when (step) {
+            1 -> {
+                SetupCard(
+                    title = "Bluetooth Access",
+                    body = "Allow Bluetooth so Karoo can read live MicroAdjust directly from your rear derailleur.",
+                ) {
+                    Button(
+                        onClick = onRequestPerms,
+                        contentPadding = CompactPadding,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                    ) {
+                        Text("Allow Bluetooth", fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+            }
+
+            2 -> {
+                SetupCard(
+                    title = "Find Rear Derailleur",
+                    body = "Bounce your bike or tap a shifter to wake your derailleur, then scan.",
+                ) {
+                    Button(
+                        onClick = { if (state.isScanning) onStopScan() else onStartScan() },
+                        enabled = !state.isBusy,
+                        contentPadding = CompactPadding,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                    ) {
+                        Text(
+                            text = if (state.isScanning) "Stop Scan" else "Scan for AXS",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+
+                    if (state.isScanning) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    if (state.scannedDevices.isEmpty() && !state.isScanning) {
+                        Text(
+                            text = "Make sure the SRAM AXS phone app is closed.",
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = Color(0xFF98A2B3),
+                        )
+                    }
+
+                    state.scannedDevices.forEach { dev ->
+                        val isKarooMatch = dev.serial != null && dev.serial in state.karooPairedSerials
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectDevice(dev) },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = dev.name,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (isKarooMatch) {
+                                        Text(
+                                            text = "Paired on Karoo",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFF32D583),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "Select ›",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF38BDF8),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            3 -> {
+                SetupCard(
+                    title = "Pair Once",
+                    body = "1. Hold the AXS button on your rear derailleur until the LED blinks.\n2. Tap Pair below.",
+                ) {
+                    Button(
+                        onClick = onPairNow,
+                        enabled = !state.isBusy,
+                        contentPadding = CompactPadding,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                    ) {
+                        if (state.isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.2.dp,
+                                color = Color.White,
+                            )
+                        } else {
+                            Text("Pair Derailleur", fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+
+                    if (state.isBusy || state.statusMessage.contains("failed", ignoreCase = true) ||
+                        state.statusMessage.contains("error", ignoreCase = true)
+                    ) {
+                        Text(
+                            text = state.statusMessage,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = if (state.isBusy) Color(0xFFFEC84B) else Color(0xFFF97066),
+                        )
+                    }
+
+                    TextButton(
+                        onClick = onChangeDevice,
+                        enabled = !state.isBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Choose another derailleur",
+                            fontSize = 11.sp,
+                            color = Color(0xFF98A2B3),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SetupCard(
+    title: String,
+    body: String,
+    content: @Composable () -> Unit,
+) {
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(10.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF151C25)),
+        shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = dev.modelName ?: dev.name,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                    )
-                    Text(
-                        text = buildString {
-                            append(dev.serial?.let { "S/N $it" } ?: dev.address)
-                            dev.firmware?.let { append(" • FW $it") }
-                            state.batteryPercent?.let { append(" • $it%") }
-                        },
-                        fontSize = 12.sp,
-                        color = Color(0xFF98A2B3),
-                    )
-                }
-                TextButton(onClick = onForget) {
-                    Text("Forget", fontSize = 12.sp, color = Color(0xFFF97066))
-                }
-            }
-
-            // Live MicroAdjust Display
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF101828))
-                    .padding(12.dp),
-            ) {
-                val trim = state.microAdjust
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        text = "MICROADJUST (d905000a)",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF98A2B3),
-                    )
-                    Text(
-                        text = trim?.let { "${it.current} / ${it.max}" } ?: "--",
-                        fontSize = 36.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Color.White,
-                    )
-                    if (trim != null) {
-                        LinearProgressIndicator(
-                            progress = { trim.fraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(8.dp)
-                                .clip(RoundedCornerShape(4.dp)),
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text("Outboard (${trim.min})", fontSize = 11.sp, color = Color(0xFF98A2B3))
-                            Text(
-                                text = buildString {
-                                    append(if (dev.isBonded) "Bonded" else "Unbonded")
-                                    val gear = state.rearGearFromKaroo ?: state.rearGearFromBle
-                                    if (gear != null) append(" • Gear $gear")
-                                },
-                                fontSize = 11.sp,
-                                color = Color(0xFF38BDF8),
-                            )
-                            Text("Inboard (${trim.max})", fontSize = 11.sp, color = Color(0xFF98A2B3))
-                        }
-                    }
-                }
-            }
-
-            // Action Buttons
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = onConnectToggle,
-                    enabled = !state.isBusy,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(46.dp),
-                ) {
-                    Text(
-                        text = if (isConnected) "Disconnect" else "Connect & Read",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                    )
-                }
-                OutlinedButton(
-                    onClick = onRunProbe,
-                    enabled = !state.isBusy,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(46.dp),
-                ) {
-                    Text("GATT Probe", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                }
-            }
-
-            if (showBondHint) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF2B2111)),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "1. Hold the physical AXS button on the rear derailleur until its green LED blinks rapidly.\n2. Tap 'Start Bond Now' below.",
-                            fontSize = 12.sp,
-                            color = Color(0xFFFEDF89),
-                        )
-                        Button(
-                            onClick = onBondClick,
-                            enabled = !state.isBusy,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF79009)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(44.dp),
-                        ) {
-                            Text("Start Bond Now (SRAMBond v1)", color = Color.Black, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            } else {
-                OutlinedButton(
-                    onClick = onBondClick,
-                    enabled = !state.isBusy,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp),
-                ) {
-                    Text(
-                        text = if (dev.isBonded) "Re-Bond (SRAMBond v1)" else "Pair Offline (SRAMBond v1)",
-                        fontSize = 13.sp,
-                    )
-                }
-            }
+            Text(
+                text = title,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+            Text(
+                text = body,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = Color(0xFFD0D5DD),
+            )
+            content()
         }
     }
 }
 
 @Composable
-private fun ScannedDeviceRow(
-    device: ScannedAxsDevice,
-    isKarooMatched: Boolean,
-    onSelect: () -> Unit,
+private fun SettingsAndDiagnosticsScreen(
+    state: AdjustUiState,
+    debugLogs: List<String>,
+    onBack: () -> Unit,
+    onRePair: () -> Unit,
+    onDisconnect: () -> Unit,
+    onForget: () -> Unit,
+    onRunProbe: () -> Unit,
+    onClearLogs: () -> Unit,
 ) {
-    Row(
+    var showRePairPrompt by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(false) }
+    val dev = state.savedDevice
+
+    Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isKarooMatched) Color(0xFF102A43) else Color(0xFF101828))
-            .clickable(onClick = onSelect)
-            .padding(12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+            .fillMaxSize()
+            .background(Color(0xFF0A0E14))
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
             Text(
-                text = device.name,
+                text = "Settings",
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
                 color = Color.White,
             )
+        }
+
+        // Derailleur details (hidden from main screen)
+        if (dev != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF151C25)),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = dev.modelName ?: dev.name,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                    val meta = buildList {
+                        dev.serial?.let { add("S/N $it") }
+                        dev.firmware?.let { add("FW $it") }
+                        state.batteryPercent?.let { add("Battery $it%") }
+                    }.joinToString(" • ")
+                    if (meta.isNotEmpty()) {
+                        Text(text = meta, fontSize = 11.sp, color = Color(0xFF98A2B3))
+                    }
+                    Text(
+                        text = state.statusMessage,
+                        fontSize = 11.sp,
+                        color = Color(0xFF667085),
+                    )
+                }
+            }
+        }
+
+        // Re-pair (useful if the rider opened the SRAM AXS phone app and rotated the key)
+        if (showRePairPrompt) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF2B2111)),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Hold the AXS button on your rear derailleur until the LED blinks, then tap Start Pair.",
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = Color(0xFFFEDF89),
+                    )
+                    Button(
+                        onClick = {
+                            showRePairPrompt = false
+                            onRePair()
+                        },
+                        enabled = !state.isBusy,
+                        contentPadding = CompactPadding,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp),
+                    ) {
+                        Text("Start Pair", fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+            }
+        } else {
+            OutlinedButton(
+                onClick = { showRePairPrompt = true },
+                enabled = !state.isBusy,
+                contentPadding = CompactPadding,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp),
+            ) {
+                Text("Re-pair Derailleur", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+        }
+
+        if (state.linkState == BleLinkState.READY) {
+            OutlinedButton(
+                onClick = onDisconnect,
+                contentPadding = CompactPadding,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(38.dp),
+            ) {
+                Text("Disconnect BLE", fontSize = 12.sp, maxLines = 1)
+            }
+        }
+
+        OutlinedButton(
+            onClick = onForget,
+            enabled = !state.isBusy,
+            contentPadding = CompactPadding,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp),
+        ) {
             Text(
-                text = buildString {
-                    append(device.address)
-                    if (isKarooMatched) append(" • Matched Karoo AXS")
-                },
+                text = "Forget Derailleur",
                 fontSize = 12.sp,
-                color = if (isKarooMatched) Color(0xFF38BDF8) else Color(0xFF98A2B3),
+                color = Color(0xFFF97066),
+                maxLines = 1,
             )
         }
-        Text(
-            text = "${device.rssi} dBm",
-            fontSize = 12.sp,
-            color = Color(0xFFD0D5DD),
-        )
+
+        // Collapsible Diagnostics (completely tucked away)
+        TextButton(
+            onClick = { showDiagnostics = !showDiagnostics },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = if (showDiagnostics) "Hide Diagnostics ▲" else "Diagnostics ▼",
+                fontSize = 11.sp,
+                color = Color(0xFF667085),
+                textAlign = TextAlign.Center,
+            )
+        }
+
+        if (showDiagnostics) {
+            OutlinedButton(
+                onClick = onRunProbe,
+                enabled = !state.isBusy,
+                contentPadding = CompactPadding,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(36.dp),
+            ) {
+                Text("Run GATT Probe", fontSize = 11.sp, maxLines = 1)
+            }
+
+            state.gattProbeReport?.let { report ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF101828)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = report,
+                        fontSize = 9.sp,
+                        lineHeight = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFFD0D5DD),
+                        modifier = Modifier.padding(8.dp),
+                    )
+                }
+            }
+
+            if (debugLogs.isNotEmpty()) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF101828)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("BLE Log", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            TextButton(onClick = onClearLogs, contentPadding = PaddingValues(4.dp)) {
+                                Text("Clear", fontSize = 10.sp)
+                            }
+                        }
+                        Text(
+                            text = debugLogs.takeLast(14).joinToString("\n"),
+                            fontSize = 9.sp,
+                            lineHeight = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF98A2B3),
+                        )
+                    }
+                }
+            }
+        }
     }
 }

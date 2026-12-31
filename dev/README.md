@@ -2,7 +2,8 @@
 
 Technical overview, build instructions, diagnostics, and architecture for **Karoo Adjust** (`dev.karooadjust`).
 
-For hardware-verified SRAM AXS BLE GATT & cryptographic findings (including why live reads work via `SRAMBond v1` and what blocks direct MicroAdjust writes), see [`PROTOCOL.md`](PROTOCOL.md).
+- **Protocol findings** (verified `d905000a`/`d905000b`, `SRAMBond v1`, and `SRAMBond v2`/`adee0001` write findings): [`PROTOCOL.md`](PROTOCOL.md)
+- **Engineering handoff** (status, ruled-out paths, exact open research questions, and next steps for future sessions): [`HANDOFF.md`](HANDOFF.md)
 
 ---
 
